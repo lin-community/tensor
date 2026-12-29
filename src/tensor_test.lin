@@ -1,0 +1,80 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+@Test
+fun TestRootFacadeEndToEndTransformerAndCodecPipeline(t: ^testing.Test) {
+	t.Equal(Version(), VERSION)
+
+	// Build a mini pure-Lin transformer block using ONLY root facade re-exports:
+	// EmbeddingLookup -> RMSNorm -> ScaledDotProductAttention(causal) -> Residual Add -> LayerNorm -> MatMul -> GELU -> CrossEntropyLoss
+	let vocab: I64 = 8
+	let dim: I64 = 4
+	let seqLen: I64 = 3
+
+	let embTable = t.AssertOk(Arange(1.0, (vocab * dim + 1) as F64, 1.0, .F64))
+	let emb2d = t.AssertOk(MulScalar(t.AssertOk(embTable.Reshape([vocab, dim])), 0.1))
+
+	let tokens = t.AssertOk(Tensor.FromI64([1, 4, 6], [1, seqLen]))
+	let x = t.AssertOk(EmbeddingLookup(emb2d, tokens)) // [1, 3, 4]
+	t.Assert(ShapesEqual(x.Shape(), [1, seqLen, dim]))
+
+	let rmsW = t.AssertOk(Ones([dim], .F64))
+	let normed = t.AssertOk(RMSNorm(x, .Some(rmsW), 1e-6))
+
+	let wq = t.AssertOk(Eye(dim, .F64))
+	let wk = t.AssertOk(Eye(dim, .F64))
+	let wv = t.AssertOk(Eye(dim, .F64))
+	let q = t.AssertOk(MatMul(normed, wq))
+	let k = t.AssertOk(MatMul(normed, wk))
+	let v = t.AssertOk(MatMul(normed, wv))
+
+	let attnOut = t.AssertOk(ScaledDotProductAttention(q, k, v, .None, true))
+	let resid = t.AssertOk(Add(x, attnOut))
+	let lnOut = t.AssertOk(LayerNorm(resid, .None, .None, 1e-5))
+
+	// Project [1, 3, 4] -> [3, 4] @ [4, 8] -> [3, 8] logits
+	let flatH = t.AssertOk(lnOut.Squeeze(0))
+	let lmHead = t.AssertOk(Transpose2D(emb2d)) // [4, 8]
+	let logits = t.AssertOk(MatMul(t.AssertOk(GELU(flatH)), lmHead))
+	t.Assert(ShapesEqual(logits.Shape(), [seqLen, vocab]))
+
+	let targets = t.AssertOk(Tensor.FromI64([2, 5, 7], [seqLen]))
+	let loss1 = t.AssertOk(CrossEntropyLoss(logits, targets))
+	let loss1Val = t.AssertOk(loss1.ItemF64())
+	t.Assert(math.IsFinite(loss1Val) && loss1Val > 0.0)
+
+	// Serialize weights to Safetensors and logits to .npy, reload, and verify exact bit equality!
+	let weights = Map[String, Tensor].New()
+	weights.Set("emb.weight", emb2d)
+	weights.Set("rms.weight", rmsW)
+	let stBytes = t.AssertOk(EncodeSafetensors(weights))
+	let loadedSt = t.AssertOk(DecodeSafetensors(stBytes.AsSlice()))
+	let embReload = t.AssertSome(loadedSt.tensors.Get("emb.weight"))
+	let xReload = t.AssertOk(EmbeddingLookup(embReload, tokens))
+	let diff = t.AssertOk(Sub(x, xReload))
+	t.Assert(math.Abs(SumAll(t.AssertOk(Abs(diff)))) == 0.0)
+
+	let npyBytes = t.AssertOk(EncodeNpy(logits))
+	let logitsReload = t.AssertOk(DecodeNpy(npyBytes.AsSlice()))
+	let loss2 = t.AssertOk(CrossEntropyLoss(logitsReload, targets))
+	t.Equal(t.AssertOk(loss2.ItemF64()), loss1Val)
+}
+
+@Test
+fun TestRootFacadeBroadcastAndGemmSmoke(t: ^testing.Test) {
+	// Verify views, broadcasting, reductions, GEMM, and activations all resolve via root facade
+	let a = t.AssertOk(Arange(0.0, 12.0, 1.0, .F32))
+	let m = t.AssertOk(a.Reshape([3, 4]))
+	let mT = t.AssertOk(m.Transpose2D())
+	let prod = t.AssertOk(MatMul(m, mT))
+	t.Assert(ShapesEqual(prod.Shape(), [3, 3]))
+	let sm = t.AssertOk(Softmax(prod, -1))
+	let rowSums = t.AssertOk(Sum(sm, -1, false))
+	t.Assert(math.Abs(t.AssertOk(rowSums.GetF64([0])) - 1.0) <= 1e-5)
+	t.Assert(math.Abs(t.AssertOk(rowSums.GetF64([2])) - 1.0) <= 1e-5)
+	let npyF = t.AssertOk(EncodeNpyFortran(prod))
+	let back = t.AssertOk(DecodeNpy(npyF.AsSlice()))
+	t.Equal(t.AssertOk(back.GetF32([2, 1])), t.AssertOk(prod.GetF32([2, 1])))
+}

@@ -1,0 +1,70 @@
+//! Error types for the `tensor` library (`tensor.core`).
+
+/// Machine-matchable classification of tensor operations and codec errors.
+pub enum TensorErrorKind {
+	InvalidShape
+	InvalidAxis
+	InvalidDType
+	ShapeMismatch
+	BroadcastError
+	NonContiguous
+	IndexOutOfBounds
+	EmptyTensor
+	NumericError
+	InvalidFormat
+	CorruptedHeader
+	OffsetOutOfBounds
+	OverlappingBuffers
+	Overflow
+	UnsupportedDType
+}
+
+def TensorErrorKind: Eq {
+	pub fun Eq(self, other: TensorErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+def TensorErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidShape => "invalid shape"
+			.InvalidAxis => "invalid axis"
+			.InvalidDType => "invalid dtype"
+			.ShapeMismatch => "shape mismatch"
+			.BroadcastError => "broadcast error"
+			.NonContiguous => "non-contiguous tensor"
+			.IndexOutOfBounds => "index out of bounds"
+			.EmptyTensor => "empty tensor"
+			.NumericError => "numeric error"
+			.InvalidFormat => "invalid format"
+			.CorruptedHeader => "corrupted header"
+			.OffsetOutOfBounds => "offset out of bounds"
+			.OverlappingBuffers => "overlapping buffers"
+			.Overflow => "integer overflow"
+			.UnsupportedDType => "unsupported dtype"
+		}
+	}
+}
+
+/// Structured error returned by tensor construction, view, kernel, and codec operations.
+pub struct TensorError {
+	pub kind: TensorErrorKind
+	pub message: String
+}
+
+def TensorError {
+	/// Constructs a `TensorError` with `kind` and human-readable `message`.
+	pub fun New(kind: TensorErrorKind, message: String) -> TensorError {
+		TensorError{ kind: kind; message: message }
+	}
+}
+
+def TensorError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 {
+			return self.kind.ToString()
+		}
+		self.kind.ToString() + ": " + self.message
+	}
+}

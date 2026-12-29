@@ -1,0 +1,251 @@
+//! Tensor shapes, strides, NumPy-compatible broadcasting, and slice specifications.
+
+import core.math
+
+/// Maximum supported tensor rank.
+pub const MAX_RANK: I64 = 32
+
+/// Shape of an N-dimensional tensor (length of each axis).
+pub alias Shape = List[I64]
+
+/// Strides of an N-dimensional tensor in element units.
+pub alias Strides = List[I64]
+
+/// Specification for slicing a single axis in `Tensor.Slice`.
+pub enum SliceSpec {
+	/// Keep the entire axis (`:`).
+	Full
+	/// Select a single index along the axis and drop that dimension (supports negative indices).
+	Index(I64)
+	/// Slice `[start, end)` with step 1 (supports negative indices; clamped to axis bounds).
+	Range(I64, I64)
+	/// Slice `[start, end)` with positive `step` (supports negative indices; clamped to axis bounds).
+	RangeStep(I64, I64, I64)
+}
+
+/// Clones an `I64` list (`Shape` or `Strides`) into a fresh independent list.
+pub fun CloneI64List(xs: List[I64]) -> List[I64] {
+	let n = xs.Len()
+	let out = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(xs[i])
+		i += 1
+	}
+	out
+}
+
+/// Returns `true` if two shapes have the same rank and identical dimension sizes.
+pub fun ShapesEqual(a: Shape, b: Shape) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Computes the total number of elements in `shape`, validating non-negative dimensions and overflow.
+/// A 0-D scalar (`[]`) has 1 element; any axis of length 0 yields 0 elements.
+pub fun NumEl(shape: Shape) -> I64 ! TensorError {
+	let rank = shape.Len()
+	if rank > MAX_RANK {
+		return .Err(TensorError.New(.InvalidShape, "rank exceeds maximum supported rank"))
+	}
+	var prod: I64 = 1
+	var hasZero = false
+	var i: I64 = 0
+	for i < rank {
+		let d = shape[i]
+		if d < 0 {
+			return .Err(TensorError.New(.InvalidShape, "negative dimension size: " + d.ToString()))
+		}
+		if d == 0 {
+			hasZero = true
+		} else if !hasZero {
+			match prod.CheckedMul(d) {
+				.Some(next) => prod = next
+				.None => return .Err(TensorError.New(.Overflow, "tensor element count overflows I64"))
+			}
+		}
+		i += 1
+	}
+	if hasZero {
+		return .Ok(0)
+	}
+	.Ok(prod)
+}
+
+/// Validates that `shape` has valid rank, non-negative dimensions, and non-overflowing element count.
+pub fun ValidateShape(shape: Shape) -> Unit ! TensorError {
+	_ = try NumEl(shape)
+	.Ok(.())
+}
+
+/// Computes standard row-major (C-order) contiguous strides for `shape`.
+pub fun DefaultStrides(shape: Shape) -> Strides ! TensorError {
+	try ValidateShape(shape)
+	let rank = shape.Len()
+	let strides = List[I64].WithCapacity(rank)
+	var i: I64 = 0
+	for i < rank {
+		strides.Push(0)
+		i += 1
+	}
+	var running: I64 = 1
+	var axis = rank - 1
+	for axis >= 0 {
+		strides[axis] = running
+		let d = shape[axis]
+		if d > 0 {
+			match running.CheckedMul(d) {
+				.Some(next) => running = next
+				.None => return .Err(TensorError.New(.Overflow, "stride computation overflows I64"))
+			}
+		} else {
+			running = 1
+		}
+		axis -= 1
+	}
+	.Ok(strides)
+}
+
+/// Computes column-major (Fortran-order) strides for `shape`.
+pub fun FortranStrides(shape: Shape) -> Strides ! TensorError {
+	try ValidateShape(shape)
+	let rank = shape.Len()
+	let strides = List[I64].WithCapacity(rank)
+	var running: I64 = 1
+	var axis: I64 = 0
+	for axis < rank {
+		strides.Push(running)
+		let d = shape[axis]
+		if d > 0 {
+			match running.CheckedMul(d) {
+				.Some(next) => running = next
+				.None => return .Err(TensorError.New(.Overflow, "fortran stride computation overflows I64"))
+			}
+		} else {
+			running = 1
+		}
+		axis += 1
+	}
+	.Ok(strides)
+}
+
+/// Returns `true` if `(shape, strides)` represents a C-contiguous (row-major) layout.
+/// Empty tensors (containing a zero dimension) and 0-D scalars are always contiguous;
+/// dimensions of size 1 may have arbitrary strides without breaking contiguity.
+pub fun IsContiguousLayout(shape: Shape, strides: Strides) -> Bool {
+	let rank = shape.Len()
+	if rank != strides.Len() {
+		return false
+	}
+	if rank == 0 {
+		return true
+	}
+	var i: I64 = 0
+	for i < rank {
+		if shape[i] == 0 {
+			return true
+		}
+		i += 1
+	}
+	var expected: I64 = 1
+	var axis = rank - 1
+	for axis >= 0 {
+		let d = shape[axis]
+		if d > 1 {
+			if strides[axis] != expected {
+				return false
+			}
+			expected *= d
+		}
+		axis -= 1
+	}
+	true
+}
+
+/// Normalizes a possibly negative axis index into `[0, rank)`.
+pub fun NormalizeAxis(axis: I64, rank: I64) -> I64 ! TensorError {
+	if rank <= 0 {
+		return .Err(TensorError.New(.InvalidAxis, "cannot index axis on 0-D scalar tensor"))
+	}
+	let norm = if axis < 0 { axis + rank } else { axis }
+	if norm < 0 || norm >= rank {
+		return .Err(TensorError.New(.InvalidAxis, "axis " + axis.ToString() + " out of bounds for rank " + rank.ToString()))
+	}
+	.Ok(norm)
+}
+
+/// Computes the NumPy-compatible broadcast output shape of `a` and `b`.
+/// Dimensions are aligned from the right; two dimensions are compatible if equal or either is 1.
+pub fun BroadcastShapes(a: Shape, b: Shape) -> Shape ! TensorError {
+	try ValidateShape(a)
+	try ValidateShape(b)
+	let ra = a.Len()
+	let rb = b.Len()
+	let outRank = if ra > rb { ra } else { rb }
+	let out = List[I64].WithCapacity(outRank)
+	var i: I64 = 0
+	for i < outRank {
+		let ia = i - (outRank - ra)
+		let ib = i - (outRank - rb)
+		let da = if ia >= 0 { a[ia] } else { 1 }
+		let db = if ib >= 0 { b[ib] } else { 1 }
+		if da == db {
+			out.Push(da)
+		} else if da == 1 {
+			out.Push(db)
+		} else if db == 1 {
+			out.Push(da)
+		} else {
+			return .Err(TensorError.New(.BroadcastError, "cannot broadcast dimensions " + da.ToString() + " and " + db.ToString()))
+		}
+		i += 1
+	}
+	try ValidateShape(out)
+	.Ok(out)
+}
+
+/// Computes zero-copy broadcast strides to view a tensor of `(shape, strides)` as `targetShape`.
+pub fun BroadcastStrides(shape: Shape, strides: Strides, targetShape: Shape) -> Strides ! TensorError {
+	try ValidateShape(targetShape)
+	let rSrc = shape.Len()
+	let rDst = targetShape.Len()
+	if rSrc != strides.Len() {
+		return .Err(TensorError.New(.InvalidShape, "shape and strides rank mismatch"))
+	}
+	if rSrc > rDst {
+		return .Err(TensorError.New(
+			.BroadcastError,
+			"cannot broadcast rank " + rSrc.ToString() + " to smaller rank " + rDst.ToString(),
+		))
+	}
+	let pad = rDst - rSrc
+	let out = List[I64].WithCapacity(rDst)
+	var i: I64 = 0
+	for i < rDst {
+		if i < pad {
+			out.Push(0)
+		} else {
+			let sd = shape[i - pad]
+			let td = targetShape[i]
+			if sd == td {
+				out.Push(strides[i - pad])
+			} else if sd == 1 {
+				out.Push(0)
+			} else {
+				return .Err(TensorError.New(.BroadcastError, "cannot broadcast axis size " + sd.ToString() + " to " + td.ToString()))
+			}
+		}
+		i += 1
+	}
+	.Ok(out)
+}

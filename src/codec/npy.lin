@@ -1,0 +1,452 @@
+//! Pure-Lin NumPy `.npy` v1.0 (and v2.0) encoder and strict fail-closed decoder (`tensor.codec`).
+
+import core.math
+import tensor.core
+
+/// Maximum allowed `.npy` header size (16 MiB).
+pub const MAX_NPY_HEADER_BYTES: I64 = 16777216
+
+fun BuildNpyShapeTuple(shape: core.Shape) -> String {
+	let rank = shape.Len()
+	if rank == 0 {
+		return "()"
+	}
+	let sb = StringBuilder.WithCapacity(rank * 4 + 4)
+	sb.AppendByte(b'(')
+	var i: I64 = 0
+	for i < rank {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.Append(shape[i].ToString())
+		i += 1
+	}
+	if rank == 1 {
+		sb.AppendByte(b',')
+	}
+	sb.AppendByte(b')')
+	sb.Build()
+}
+
+fun AppendTensorDataFortranLE(buf: List[U8], t: core.Tensor) -> Unit ! core.TensorError {
+	let sh = t.Shape()
+	let rank = sh.Len()
+	let n = t.NumEl()
+	if n == 0 {
+		return .Ok(.())
+	}
+	if rank <= 1 {
+		AppendTensorDataLE(buf, t)
+		return .Ok(.())
+	}
+	// Column-major (Fortran) order varies axis 0 fastest: reverse axes, materialize C-order, then write LE bytes!
+	let revDims = List[I64].WithCapacity(rank)
+	var axis = rank - 1
+	for axis >= 0 {
+		revDims.Push(axis)
+		axis -= 1
+	}
+	let permuted = try t.Permute(revDims)
+	AppendTensorDataLE(buf, permuted)
+	.Ok(.())
+}
+
+/// Encodes `t` as a NumPy `.npy` v1.0 (or v2.0 if header exceeds 65535 bytes) binary buffer
+/// using C-order (`fortran_order: False`) and 64-byte header alignment.
+pub fun EncodeNpy(t: core.Tensor) -> List[U8] ! core.TensorError {
+	EncodeNpyWithOrder(t, false)
+}
+
+/// Encodes `t` as a NumPy `.npy` binary buffer using Fortran column-major order (`fortran_order: True`).
+pub fun EncodeNpyFortran(t: core.Tensor) -> List[U8] ! core.TensorError {
+	EncodeNpyWithOrder(t, true)
+}
+
+/// Encodes `t` as a NumPy `.npy` binary buffer with explicit `fortranOrder` flag.
+pub fun EncodeNpyWithOrder(t: core.Tensor, fortranOrder: Bool) -> List[U8] ! core.TensorError {
+	let sh = t.Shape()
+	let numel = try core.NumEl(sh)
+	let payloadBytes = match numel.CheckedMul(t.DType().ByteSize()) {
+		.Some(v) => v
+		.None => return .Err(core.TensorError.New(.Overflow, "npy payload size overflows I64"))
+	}
+	let orderStr = if fortranOrder { "True" } else { "False" }
+	let dictStr = "{'descr': '" + t.DType().NpyDescr() + "', 'fortran_order': " + orderStr + ", 'shape': " +
+		BuildNpyShapeTuple(sh) + ", }"
+	let rawHeader = dictStr.Bytes()
+
+	// Determine version: v1.0 uses 10-byte preamble (u16le header len), v2.0 uses 12-byte preamble (u32le)
+	var major: U8 = 1u8
+	var preambleLen: I64 = 10
+	var unpadded = preambleLen + rawHeader.Len() + 1 // +1 for trailing '\n'
+	var pad = (64 - unpadded % 64) % 64
+	var headerLen = rawHeader.Len() + pad + 1
+	if headerLen > 65535 {
+		major = 2u8
+		preambleLen = 12
+		unpadded = preambleLen + rawHeader.Len() + 1
+		pad = (64 - unpadded % 64) % 64
+		headerLen = rawHeader.Len() + pad + 1
+		if headerLen > MAX_NPY_HEADER_BYTES {
+			return .Err(core.TensorError.New(.CorruptedHeader, "npy header exceeds maximum size"))
+		}
+	}
+
+	let totalLen = match (preambleLen + headerLen).CheckedAdd(payloadBytes) {
+		.Some(v) => v
+		.None => return .Err(core.TensorError.New(.Overflow, "npy total size overflows I64"))
+	}
+	let out = List[U8].WithCapacity(totalLen)
+	// Magic: \x93NUMPY
+	out.Push(0x93u8)
+	out.Push(b'N')
+	out.Push(b'U')
+	out.Push(b'M')
+	out.Push(b'P')
+	out.Push(b'Y')
+	// Version: major.0
+	out.Push(major)
+	out.Push(0u8)
+	if major == 1u8 {
+		PushU16LE(out, headerLen as U16)
+	} else {
+		PushU32LE(out, headerLen as U32)
+	}
+	out.AppendSlice(rawHeader)
+	var pi: I64 = 0
+	for pi < pad {
+		out.Push(b' ')
+		pi += 1
+	}
+	out.Push(b'\n')
+
+	if fortranOrder {
+		try AppendTensorDataFortranLE(out, t)
+	} else {
+		AppendTensorDataLE(out, t)
+	}
+	.Ok(out)
+}
+
+// --- Strict Python Dict Literal Parser for `.npy` Headers ---
+
+struct NpyHeader {
+	descr: String
+	fortranOrder: Bool
+	shape: core.Shape
+}
+
+struct NpyParser {
+	buf: Slice[U8]
+	pos: I64
+}
+
+def NpyParser {
+	fun SkipWS(var self) {
+		let n = self.buf.Len()
+		for self.pos < n {
+			let b = self.buf[self.pos]
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Peek(self) -> ?U8 {
+		if self.pos < self.buf.Len() {
+			return .Some(self.buf[self.pos])
+		}
+		.None
+	}
+
+	fun ExpectByte(var self, expected: U8) -> Unit ! core.TensorError {
+		self.SkipWS()
+		match self.Peek() {
+			.Some(b) => {
+				if b == expected {
+					self.pos += 1
+					return .Ok(.())
+				}
+				.Err(core.TensorError.New(.CorruptedHeader, "unexpected token in npy header dict"))
+			}
+			.None => .Err(core.TensorError.New(.CorruptedHeader, "unexpected end of npy header"))
+		}
+	}
+
+	fun ParseQuotedString(var self) -> String ! core.TensorError {
+		self.SkipWS()
+		let quote = match self.Peek() {
+			.Some(b) => {
+				if b != b'\'' && b != b'"' {
+					return .Err(core.TensorError.New(.CorruptedHeader, "expected quoted string in npy header"))
+				}
+				self.pos += 1
+				b
+			}
+			.None => return .Err(core.TensorError.New(.CorruptedHeader, "unexpected EOF reading npy string"))
+		}
+		let start = self.pos
+		let n = self.buf.Len()
+		for self.pos < n {
+			let b = self.buf[self.pos]
+			if b == quote {
+				let s = String.FromBytes(self.buf[start..self.pos])
+				self.pos += 1
+				return .Ok(s)
+			}
+			if b == b'\\' || b < 0x20u8 || b >= 0x80u8 {
+				return .Err(core.TensorError.New(.CorruptedHeader, "invalid character in npy header string"))
+			}
+			self.pos += 1
+		}
+		.Err(core.TensorError.New(.CorruptedHeader, "unterminated string in npy header"))
+	}
+
+	fun ParseBool(var self) -> Bool ! core.TensorError {
+		self.SkipWS()
+		let n = self.buf.Len()
+		if self.pos + 4 <= n && self.buf[self.pos] == b'T' && self.buf[self.pos + 1] == b'r' &&
+				self.buf[self.pos + 2] == b'u' && self.buf[self.pos + 3] == b'e' {
+			self.pos += 4
+			return .Ok(true)
+		}
+		if self.pos + 5 <= n && self.buf[self.pos] == b'F' && self.buf[self.pos + 1] == b'a' &&
+				self.buf[self.pos + 2] == b'l' && self.buf[self.pos + 3] == b's' &&
+				self.buf[self.pos + 4] == b'e' {
+			self.pos += 5
+			return .Ok(false)
+		}
+		.Err(core.TensorError.New(.CorruptedHeader, "expected True or False for fortran_order in npy header"))
+	}
+
+	fun ParseNonNegInt(var self) -> I64 ! core.TensorError {
+		self.SkipWS()
+		let n = self.buf.Len()
+		if self.pos >= n {
+			return .Err(core.TensorError.New(.CorruptedHeader, "unexpected EOF reading npy shape integer"))
+		}
+		let first = self.buf[self.pos]
+		if first < b'0' || first > b'9' {
+			return .Err(core.TensorError.New(.CorruptedHeader, "invalid non-negative integer in npy shape"))
+		}
+		var val: I64 = 0
+		for self.pos < n {
+			let b = self.buf[self.pos]
+			if b < b'0' || b > b'9' {
+				break
+			}
+			let digit = (b - b'0') as I64
+			let mul = match val.CheckedMul(10) {
+				.Some(v) => v
+				.None => return .Err(core.TensorError.New(.Overflow, "npy shape dimension overflows I64"))
+			}
+			val = match mul.CheckedAdd(digit) {
+				.Some(v) => v
+				.None => return .Err(core.TensorError.New(.Overflow, "npy shape dimension overflows I64"))
+			}
+			self.pos += 1
+		}
+		// Allow optional Python 2 'L' suffix (legacy NumPy headers)
+		if self.pos < n && self.buf[self.pos] == b'L' {
+			self.pos += 1
+		}
+		.Ok(val)
+	}
+
+	fun ParseShapeTuple(var self) -> core.Shape ! core.TensorError {
+		try self.ExpectByte(b'(')
+		self.SkipWS()
+		let dims: List[I64] = []
+		match self.Peek() {
+			.Some(b) => {
+				if b == b')' {
+					self.pos += 1
+					return .Ok(dims)
+				}
+			}
+			.None => return .Err(core.TensorError.New(.CorruptedHeader, "unterminated shape tuple in npy header"))
+		}
+		var sawComma = false
+		for true {
+			let d = try self.ParseNonNegInt()
+			dims.Push(d)
+			self.SkipWS()
+			match self.Peek() {
+				.Some(b) => {
+					if b == b',' {
+						sawComma = true
+						self.pos += 1
+						self.SkipWS()
+						match self.Peek() {
+							.Some(nextB) => {
+								if nextB == b')' {
+									self.pos += 1
+									break
+								}
+							}
+							.None => return .Err(core.TensorError.New(.CorruptedHeader, "unterminated shape tuple"))
+						}
+					} else if b == b')' {
+						self.pos += 1
+						break
+					} else {
+						return .Err(core.TensorError.New(.CorruptedHeader, "expected ',' or ')' in npy shape tuple"))
+					}
+				}
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "unterminated shape tuple in npy header"))
+			}
+		}
+		if dims.Len() == 1 && !sawComma {
+			return .Err(core.TensorError.New(.CorruptedHeader, "1-D npy shape tuple must include trailing comma"))
+		}
+		try core.ValidateShape(dims)
+		.Ok(dims)
+	}
+
+	fun ParseHeaderDict(var self) -> NpyHeader ! core.TensorError {
+		try self.ExpectByte(b'{')
+		var hasDescr = false
+		var hasOrder = false
+		var hasShape = false
+		var descr = ""
+		var fortranOrder = false
+		var shape: List[I64] = []
+
+		for true {
+			self.SkipWS()
+			match self.Peek() {
+				.Some(b) => {
+					if b == b'}' {
+						self.pos += 1
+						break
+					}
+				}
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "unterminated dict in npy header"))
+			}
+
+			let key = try self.ParseQuotedString()
+			try self.ExpectByte(b':')
+			if key == "descr" {
+				if hasDescr {
+					return .Err(core.TensorError.New(.CorruptedHeader, "duplicate 'descr' key in npy header"))
+				}
+				descr = try self.ParseQuotedString()
+				hasDescr = true
+			} else if key == "fortran_order" {
+				if hasOrder {
+					return .Err(core.TensorError.New(.CorruptedHeader, "duplicate 'fortran_order' key in npy header"))
+				}
+				fortranOrder = try self.ParseBool()
+				hasOrder = true
+			} else if key == "shape" {
+				if hasShape {
+					return .Err(core.TensorError.New(.CorruptedHeader, "duplicate 'shape' key in npy header"))
+				}
+				shape = try self.ParseShapeTuple()
+				hasShape = true
+			} else {
+				return .Err(core.TensorError.New(.CorruptedHeader, "unknown key in npy header dict: " + key))
+			}
+
+			self.SkipWS()
+			match self.Peek() {
+				.Some(b) => {
+					if b == b',' {
+						self.pos += 1
+					} else if b == b'}' {
+						self.pos += 1
+						break
+					} else {
+						return .Err(core.TensorError.New(.CorruptedHeader, "expected ',' or '}' in npy header dict"))
+					}
+				}
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "unterminated npy header dict"))
+			}
+		}
+
+		self.SkipWS()
+		if self.pos != self.buf.Len() {
+			return .Err(core.TensorError.New(.CorruptedHeader, "trailing characters after npy header dict"))
+		}
+		if !hasDescr || !hasOrder || !hasShape {
+			return .Err(core.TensorError.New(
+				.CorruptedHeader,
+				"npy header missing required key ('descr', 'fortran_order', or 'shape')",
+			))
+		}
+		.Ok(NpyHeader{ descr: descr; fortranOrder: fortranOrder; shape: shape })
+	}
+}
+
+/// Decodes a NumPy `.npy` v1.0 / v2.0 binary payload with strict fail-closed validation.
+/// Supports C-order (`fortran_order: False`) and Fortran-order (`fortran_order: True`),
+/// returning a C-contiguous `Tensor` with exact logical element coordinates.
+pub fun DecodeNpy(data: Slice[U8]) -> core.Tensor ! core.TensorError {
+	let totalLen = data.Len()
+	if totalLen < 10 {
+		return .Err(core.TensorError.New(.InvalidFormat, "npy data shorter than 10-byte preamble"))
+	}
+	if data[0] != 0x93u8 || data[1] != b'N' || data[2] != b'U' || data[3] != b'M' ||
+			data[4] != b'P' || data[5] != b'Y' {
+		return .Err(core.TensorError.New(.InvalidFormat, "invalid npy magic bytes"))
+	}
+	let major = data[6]
+	let minor = data[7]
+	var headerStart: I64 = 10
+	var headerLen: I64 = 0
+	if major == 1u8 && minor == 0u8 {
+		headerLen = ReadU16LE(data, 8) as I64
+		headerStart = 10
+	} else if major == 2u8 && minor == 0u8 {
+		if totalLen < 12 {
+			return .Err(core.TensorError.New(.InvalidFormat, "npy v2.0 data shorter than 12-byte preamble"))
+		}
+		let h32 = ReadU32LE(data, 8)
+		if h32 > MAX_NPY_HEADER_BYTES as U32 {
+			return .Err(core.TensorError.New(.CorruptedHeader, "npy v2.0 header length exceeds safety limit"))
+		}
+		headerLen = h32 as I64
+		headerStart = 12
+	} else {
+		return .Err(core.TensorError.New(
+			.InvalidFormat,
+			"unsupported npy format version " + major.ToString() + "." + minor.ToString(),
+		))
+	}
+
+	if headerLen <= 0 || headerLen > totalLen - headerStart {
+		return .Err(core.TensorError.New(.CorruptedHeader, "npy header length out of bounds"))
+	}
+	let headerEnd = headerStart + headerLen
+	if data[headerEnd - 1] != b'\n' {
+		return .Err(core.TensorError.New(.CorruptedHeader, "npy header must terminate with newline"))
+	}
+
+	var parser = NpyParser{ buf: data[headerStart..headerEnd]; pos: 0 }
+	let hdr = try parser.ParseHeaderDict()
+	let dtype = try core.DType.FromNpyDescr(hdr.descr)
+	let numel = try core.NumEl(hdr.shape)
+	let expectedBytes = match numel.CheckedMul(dtype.ByteSize()) {
+		.Some(v) => v
+		.None => return .Err(core.TensorError.New(.Overflow, "npy payload byte size overflows I64"))
+	}
+	let actualPayload = totalLen - headerEnd
+	if actualPayload != expectedBytes {
+		return .Err(core.TensorError.New(
+			.InvalidFormat,
+			"npy payload byte length " + actualPayload.ToString() +
+				" does not match expected " + expectedBytes.ToString(),
+		))
+	}
+
+	let rawStorage = DecodeTensorStorageLE(data[headerEnd..totalLen], dtype, numel)
+	if hdr.fortranOrder && hdr.shape.Len() > 1 {
+		let fStrides = try core.FortranStrides(hdr.shape)
+		let fTensor = try core.Tensor.FromParts(dtype, hdr.shape, fStrides, 0, rawStorage)
+		return .Ok(fTensor.Contiguous())
+	}
+	let cStrides = try core.DefaultStrides(hdr.shape)
+	core.Tensor.FromParts(dtype, hdr.shape, cStrides, 0, rawStorage)
+}

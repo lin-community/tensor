@@ -1,0 +1,461 @@
+//! Pure-Lin Safetensors binary codec with strict bounds, overflow, and overlap validation (`tensor.codec`).
+
+import core.math
+import core.mem
+import std.json
+import std.strings
+import tensor.core
+
+/// Maximum allowed Safetensors JSON header size (100 MiB, matching the reference specification).
+pub const MAX_SAFETENSORS_HEADER_BYTES: I64 = 104857600
+
+/// Decoded Safetensors archive containing named tensors and optional string metadata.
+pub struct SafetensorsFile {
+	pub tensors: Map[String, core.Tensor]
+	pub metadata: Map[String, String]
+	pub tensorOrder: List[String]
+}
+
+// --- Portable Little-Endian Binary Helpers ---
+
+fun PushU16LE(buf: List[U8], v: U16) {
+	buf.Push((v & 0xFFu16) as U8)
+	buf.Push(((v >> 8u16) & 0xFFu16) as U8)
+}
+
+fun PushU32LE(buf: List[U8], v: U32) {
+	buf.Push((v & 0xFFu32) as U8)
+	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+fun PushU64LE(buf: List[U8], v: U64) {
+	buf.Push((v & 0xFFu64) as U8)
+	buf.Push(((v >> 8u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 16u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 24u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 32u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 40u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 48u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 56u64) & 0xFFu64) as U8)
+}
+
+fun ReadU16LE(data: Slice[U8], off: I64) -> U16 {
+	(data[off] as U16) | ((data[off + 1] as U16) << 8u16)
+}
+
+fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
+	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
+		((data[off + 3] as U32) << 24u32)
+}
+
+fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
+	(data[off] as U64) | ((data[off + 1] as U64) << 8u64) | ((data[off + 2] as U64) << 16u64) |
+		((data[off + 3] as U64) << 24u64) | ((data[off + 4] as U64) << 32u64) |
+		((data[off + 5] as U64) << 40u64) | ((data[off + 6] as U64) << 48u64) |
+		((data[off + 7] as U64) << 56u64)
+}
+
+fun AppendTensorDataLE(buf: List[U8], t: core.Tensor) {
+	let c = t.Contiguous()
+	let n = c.NumEl()
+	match c.RawStorage() {
+		.F32(xs) => {
+			var i: I64 = 0
+			for i < n {
+				let bits = unsafe mem.BitCast[U32, F32](xs[i])
+				PushU32LE(buf, bits)
+				i += 1
+			}
+		}
+		.F64(xs) => {
+			var i: I64 = 0
+			for i < n {
+				let bits = unsafe mem.BitCast[U64, F64](xs[i])
+				PushU64LE(buf, bits)
+				i += 1
+			}
+		}
+		.I64(xs) => {
+			var i: I64 = 0
+			for i < n {
+				PushU64LE(buf, xs[i] as U64)
+				i += 1
+			}
+		}
+		.U8(xs) => {
+			if n > 0 {
+				buf.AppendSlice(xs.AsSlice())
+			}
+		}
+	}
+}
+
+fun DecodeTensorStorageLE(raw: Slice[U8], dtype: core.DType, numel: I64) -> core.Storage {
+	match dtype {
+		.F32 => {
+			let xs = List[F32].WithCapacity(numel)
+			var i: I64 = 0
+			for i < numel {
+				let bits = ReadU32LE(raw, i * 4)
+				xs.Push(unsafe mem.BitCast[F32, U32](bits))
+				i += 1
+			}
+			core.Storage.F32(xs)
+		}
+		.F64 => {
+			let xs = List[F64].WithCapacity(numel)
+			var i: I64 = 0
+			for i < numel {
+				let bits = ReadU64LE(raw, i * 8)
+				xs.Push(unsafe mem.BitCast[F64, U64](bits))
+				i += 1
+			}
+			core.Storage.F64(xs)
+		}
+		.I64 => {
+			let xs = List[I64].WithCapacity(numel)
+			var i: I64 = 0
+			for i < numel {
+				xs.Push(ReadU64LE(raw, i * 8) as I64)
+				i += 1
+			}
+			core.Storage.I64(xs)
+		}
+		.U8 => {
+			let xs = List[U8].WithCapacity(numel)
+			if numel > 0 {
+				xs.AppendSlice(raw[0..numel])
+			}
+			core.Storage.U8(xs)
+		}
+	}
+}
+
+struct SafetensorsEntry {
+	name: String
+	dtype: core.DType
+	shape: core.Shape
+	numel: I64
+	begin: I64
+	end: I64
+}
+
+fun SortEntriesByOffset(entries: List[SafetensorsEntry]) {
+	// Insertion sort on offset intervals (typically tens to thousands of tensors)
+	let n = entries.Len()
+	var i: I64 = 1
+	for i < n {
+		let key = entries[i]
+		var j = i - 1
+		for j >= 0 {
+			let cur = entries[j]
+			let greater = cur.begin > key.begin || (cur.begin == key.begin && cur.end > key.end)
+			if greater {
+				entries[j + 1] = cur
+				j -= 1
+			} else {
+				break
+			}
+		}
+		entries[j + 1] = key
+		i += 1
+	}
+}
+
+/// Encodes a map of named tensors into the binary Safetensors format without extra metadata.
+pub fun EncodeSafetensors(tensors: Map[String, core.Tensor]) -> List[U8] ! core.TensorError {
+	let emptyMeta = Map[String, String].New()
+	EncodeSafetensorsWithMetadata(tensors, emptyMeta)
+}
+
+/// Encodes named tensors and optional string `__metadata__` into the binary Safetensors format.
+/// Keys are sorted lexicographically for deterministic output and headers are 8-byte space-padded.
+pub fun EncodeSafetensorsWithMetadata(
+	tensors: Map[String, core.Tensor],
+	metadata: Map[String, String],
+) -> List[U8] ! core.TensorError {
+	let names = tensors.Keys()
+	names.Sort()
+
+	let rootObj = Map[String, json.Value].WithCapacity(names.Len() + 1)
+	if metadata.Len() > 0 {
+		let metaObj = Map[String, json.Value].WithCapacity(metadata.Len())
+		let metaKeys = metadata.Keys()
+		metaKeys.Sort()
+		var mi: I64 = 0
+		for mi < metaKeys.Len() {
+			let mk = metaKeys[mi]
+			match metadata.Get(mk) {
+				.Some(mv) => metaObj.Set(mk, json.Value.Str(mv))
+				.None => {}
+			}
+			mi += 1
+		}
+		rootObj.Set("__metadata__", json.Value.Obj(metaObj))
+	}
+
+	var curOffset: I64 = 0
+	var i: I64 = 0
+	for i < names.Len() {
+		let name = names[i]
+		if name == "__metadata__" {
+			return .Err(core.TensorError.New(.InvalidFormat, "tensor name cannot be reserved '__metadata__'"))
+		}
+		let t = match tensors.Get(name) {
+			.Some(v) => v
+			.None => return .Err(core.TensorError.New(.InvalidFormat, "missing tensor for key: " + name))
+		}
+		let sh = t.Shape()
+		let numel = try core.NumEl(sh)
+		let byteLen = match numel.CheckedMul(t.DType().ByteSize()) {
+			.Some(v) => v
+			.None => return .Err(core.TensorError.New(.Overflow, "tensor byte size overflows I64"))
+		}
+		let endOffset = match curOffset.CheckedAdd(byteLen) {
+			.Some(v) => v
+			.None => return .Err(core.TensorError.New(.Overflow, "safetensors payload offset overflows I64"))
+		}
+
+		let shapeArr = List[json.Value].WithCapacity(sh.Len())
+		var si: I64 = 0
+		for si < sh.Len() {
+			shapeArr.Push(json.Value.Int(sh[si]))
+			si += 1
+		}
+		let offArr: List[json.Value] = [json.Value.Int(curOffset), json.Value.Int(endOffset)]
+
+		let entryObj = Map[String, json.Value].WithCapacity(3)
+		entryObj.Set("dtype", json.Value.Str(t.DType().SafetensorsTag()))
+		entryObj.Set("shape", json.Value.Arr(shapeArr))
+		entryObj.Set("data_offsets", json.Value.Arr(offArr))
+		rootObj.Set(name, json.Value.Obj(entryObj))
+
+		curOffset = endOffset
+		i += 1
+	}
+
+	let headerJson = json.Value
+		.Obj(rootObj)
+		.StringifyWith(json.StringifyConfig{ sortKeys: true; indent: 0; maxDepth: 64 })
+	let rawHeaderBytes = headerJson.Bytes()
+	let rem = rawHeaderBytes.Len() % 8
+	let pad = if rem == 0 { 0 } else { 8 - rem }
+	let headerLen = rawHeaderBytes.Len() + pad
+	if headerLen > MAX_SAFETENSORS_HEADER_BYTES {
+		return .Err(core.TensorError.New(.CorruptedHeader, "safetensors header exceeds maximum allowed size"))
+	}
+
+	let totalBytes = match (8 + headerLen).CheckedAdd(curOffset) {
+		.Some(v) => v
+		.None => return .Err(core.TensorError.New(.Overflow, "safetensors total output size overflows I64"))
+	}
+	let out = List[U8].WithCapacity(totalBytes)
+	PushU64LE(out, headerLen as U64)
+	out.AppendSlice(rawHeaderBytes)
+	var pi: I64 = 0
+	for pi < pad {
+		out.Push(b' ')
+		pi += 1
+	}
+
+	i = 0
+	for i < names.Len() {
+		match tensors.Get(names[i]) {
+			.Some(t) => AppendTensorDataLE(out, t)
+			.None => {}
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes a binary Safetensors payload with strict fail-closed validation:
+/// checks header length bounds, UTF-8 validity, strict JSON parsing (rejecting duplicate keys),
+/// supported dtypes, non-overflowing shapes, exact byte lengths, no overlapping buffers,
+/// and no unreferenced gaps or trailing bytes.
+pub fun DecodeSafetensors(data: Slice[U8]) -> SafetensorsFile ! core.TensorError {
+	let totalLen = data.Len()
+	if totalLen < 8 {
+		return .Err(core.TensorError.New(.CorruptedHeader, "safetensors payload shorter than 8-byte header length"))
+	}
+	let headerLenU64 = ReadU64LE(data, 0)
+	if headerLenU64 == 0u64 {
+		return .Err(core.TensorError.New(.CorruptedHeader, "safetensors header length cannot be zero"))
+	}
+	if headerLenU64 > MAX_SAFETENSORS_HEADER_BYTES as U64 {
+		return .Err(core.TensorError.New(.CorruptedHeader, "safetensors header length exceeds 100 MiB safety limit"))
+	}
+	let headerLen = headerLenU64 as I64
+	if headerLen > totalLen - 8 {
+		return .Err(core.TensorError.New(.CorruptedHeader, "safetensors header length exceeds file size"))
+	}
+	let dataStart = 8 + headerLen
+	let payloadLen = totalLen - dataStart
+
+	let headerStr = String.FromBytes(data[8..dataStart])
+	if !headerStr.IsValidUtf8() {
+		return .Err(core.TensorError.New(.CorruptedHeader, "safetensors header is not valid UTF-8"))
+	}
+
+	let parsed = match json.ParseWith(headerStr, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 16 }) {
+		.Ok(v) => v
+		.Err(e) => return .Err(core.TensorError.New(.CorruptedHeader, "invalid safetensors JSON header: " + e.ToString()))
+	}
+
+	let rootMap = match parsed.AsObj() {
+		.Some(m) => m
+		.None => return .Err(core.TensorError.New(.CorruptedHeader, "safetensors header root must be a JSON object"))
+	}
+
+	let metadata = Map[String, String].New()
+	let entries: List[SafetensorsEntry] = []
+	let keys = rootMap.Keys()
+	var ki: I64 = 0
+	for ki < keys.Len() {
+		let k = keys[ki]
+		let val = match rootMap.Get(k) {
+			.Some(v) => v
+			.None => {
+				ki += 1
+				continue
+			}
+		}
+		if k == "__metadata__" {
+			let metaObj = match val.AsObj() {
+				.Some(m) => m
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "__metadata__ must be a JSON object"))
+			}
+			let mKeys = metaObj.Keys()
+			var mi: I64 = 0
+			for mi < mKeys.Len() {
+				let mk = mKeys[mi]
+				match metaObj.Get(mk) {
+					.Some(mv) => match mv.AsStr() {
+						.Some(ms) => metadata.Set(mk, ms)
+						.None => return .Err(core.TensorError.New(.CorruptedHeader, "__metadata__ values must be strings"))
+					}
+					.None => {}
+				}
+				mi += 1
+			}
+		} else {
+			let entryObj = match val.AsObj() {
+				.Some(m) => m
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "tensor entry must be a JSON object: " + k))
+			}
+			let dtypeTag = match entryObj.Get("dtype") {
+				.Some(dv) => match dv.AsStr() {
+					.Some(s) => s
+					.None => return .Err(core.TensorError.New(.CorruptedHeader, "tensor dtype must be a string: " + k))
+				}
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "missing dtype field for tensor: " + k))
+			}
+			let dtype = try core.DType.FromSafetensorsTag(dtypeTag)
+
+			let shapeArr = match entryObj.Get("shape") {
+				.Some(sv) => match sv.AsArr() {
+					.Some(a) => a
+					.None => return .Err(core.TensorError.New(.CorruptedHeader, "tensor shape must be an array: " + k))
+				}
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "missing shape field for tensor: " + k))
+			}
+			let shape = List[I64].WithCapacity(shapeArr.Len())
+			var si: I64 = 0
+			for si < shapeArr.Len() {
+				match shapeArr[si].AsInt() {
+					.Some(d) => {
+						if d < 0 {
+							return .Err(core.TensorError.New(.InvalidShape, "negative dimension in safetensors shape: " + k))
+						}
+						shape.Push(d)
+					}
+					.None => return .Err(core.TensorError.New(.CorruptedHeader, "shape element must be an integer: " + k))
+				}
+				si += 1
+			}
+			let numel = try core.NumEl(shape)
+			let expectedBytes = match numel.CheckedMul(dtype.ByteSize()) {
+				.Some(v) => v
+				.None => return .Err(core.TensorError.New(.Overflow, "tensor byte size overflows I64: " + k))
+			}
+
+			let offArr = match entryObj.Get("data_offsets") {
+				.Some(ov) => match ov.AsArr() {
+					.Some(a) => a
+					.None => return .Err(core.TensorError.New(.CorruptedHeader, "data_offsets must be an array: " + k))
+				}
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "missing data_offsets field: " + k))
+			}
+			if offArr.Len() != 2 {
+				return .Err(core.TensorError.New(.CorruptedHeader, "data_offsets must have exactly 2 elements: " + k))
+			}
+			let begin = match offArr[0].AsInt() {
+				.Some(v) => v
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "data_offsets[0] must be an integer: " + k))
+			}
+			let end = match offArr[1].AsInt() {
+				.Some(v) => v
+				.None => return .Err(core.TensorError.New(.CorruptedHeader, "data_offsets[1] must be an integer: " + k))
+			}
+			if begin < 0 || end < 0 || begin > end {
+				return .Err(core.TensorError.New(.OffsetOutOfBounds, "invalid data_offsets range for tensor: " + k))
+			}
+			if end > payloadLen {
+				return .Err(core.TensorError.New(.OffsetOutOfBounds, "data_offsets exceed payload length for tensor: " + k))
+			}
+			if end - begin != expectedBytes {
+				return .Err(core.TensorError.New(
+					.InvalidFormat,
+					"data_offsets span does not match shape * dtype size for tensor: " + k,
+				))
+			}
+
+			entries.Push(SafetensorsEntry{
+				name: k
+				dtype: dtype
+				shape: shape
+				numel: numel
+				begin: begin
+				end: end
+			})
+		}
+		ki += 1
+	}
+
+	// Sort entries by data offset to verify zero overlap and tight buffer coverage
+	SortEntriesByOffset(entries)
+	var prevEnd: I64 = 0
+	var ei: I64 = 0
+	for ei < entries.Len() {
+		let ent = entries[ei]
+		if ent.begin < prevEnd {
+			return .Err(core.TensorError.New(.OverlappingBuffers, "overlapping tensor data_offsets detected at tensor: " + ent.name))
+		}
+		if ent.begin > prevEnd {
+			return .Err(core.TensorError.New(.InvalidFormat, "unreferenced gap before tensor data_offsets: " + ent.name))
+		}
+		prevEnd = ent.end
+		ei += 1
+	}
+	if prevEnd != payloadLen {
+		return .Err(core.TensorError.New(.InvalidFormat, "safetensors payload contains unreferenced trailing bytes"))
+	}
+
+	let tensors = Map[String, core.Tensor].WithCapacity(entries.Len())
+	let order = List[String].WithCapacity(entries.Len())
+	ei = 0
+	for ei < entries.Len() {
+		let ent = entries[ei]
+		let slice = data[dataStart + ent.begin..dataStart + ent.end]
+		let st = DecodeTensorStorageLE(slice, ent.dtype, ent.numel)
+		let strides = try core.DefaultStrides(ent.shape)
+		let tensor = try core.Tensor.FromParts(ent.dtype, ent.shape, strides, 0, st)
+		tensors.Set(ent.name, tensor)
+		order.Push(ent.name)
+		ei += 1
+	}
+
+	.Ok(SafetensorsFile{ tensors: tensors; metadata: metadata; tensorOrder: order })
+}

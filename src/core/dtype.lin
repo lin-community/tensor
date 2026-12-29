@@ -1,0 +1,128 @@
+//! Element data types (`DType`) and format tags for Safetensors and NumPy `.npy`.
+
+/// Scalar element types supported by `Tensor`.
+pub enum DType {
+	F32
+	F64
+	I64
+	U8
+}
+
+def DType: Eq {
+	pub fun Eq(self, other: DType) -> Bool {
+		match self {
+			.F32 => match other {
+				.F32 => true
+				_ => false
+			}
+			.F64 => match other {
+				.F64 => true
+				_ => false
+			}
+			.I64 => match other {
+				.I64 => true
+				_ => false
+			}
+			.U8 => match other {
+				.U8 => true
+				_ => false
+			}
+		}
+	}
+}
+
+def DType: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+def DType {
+	/// Size of a single scalar element in bytes.
+	pub fun ByteSize(self) -> I64 {
+		match self {
+			.F32 => 4
+			.F64 => 8
+			.I64 => 8
+			.U8 => 1
+		}
+	}
+
+	/// Canonical lowercase name of this dtype (`"f32"`, `"f64"`, `"i64"`, `"u8"`).
+	pub fun Name(self) -> String {
+		match self {
+			.F32 => "f32"
+			.F64 => "f64"
+			.I64 => "i64"
+			.U8 => "u8"
+		}
+	}
+
+	/// Returns `true` if this dtype is floating-point (`F32` or `F64`).
+	pub fun IsFloat(self) -> Bool {
+		match self {
+			.F32 => true
+			.F64 => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if this dtype is an integer type (`I64` or `U8`).
+	pub fun IsInteger(self) -> Bool {
+		!self.IsFloat()
+	}
+
+	/// Returns the Safetensors JSON dtype string (`"F32"`, `"F64"`, `"I64"`, `"U8"`).
+	pub fun SafetensorsTag(self) -> String {
+		match self {
+			.F32 => "F32"
+			.F64 => "F64"
+			.I64 => "I64"
+			.U8 => "U8"
+		}
+	}
+
+	/// Parses a Safetensors dtype tag strictly; rejects unsupported dtypes fail-closed.
+	pub fun FromSafetensorsTag(tag: String) -> DType ! TensorError {
+		if tag == "F32" {
+			return .Ok(.F32)
+		}
+		if tag == "F64" {
+			return .Ok(.F64)
+		}
+		if tag == "I64" {
+			return .Ok(.I64)
+		}
+		if tag == "U8" {
+			return .Ok(.U8)
+		}
+		.Err(TensorError.New(.UnsupportedDType, "unsupported safetensors dtype: " + tag))
+	}
+
+	/// Returns the little-endian NumPy `.npy` dtype descriptor (`"<f4"`, `"<f8"`, `"<i8"`, `"|u1"`).
+	pub fun NpyDescr(self) -> String {
+		match self {
+			.F32 => "<f4"
+			.F64 => "<f8"
+			.I64 => "<i8"
+			.U8 => "|u1"
+		}
+	}
+
+	/// Parses a NumPy `.npy` dtype descriptor strictly; rejects big-endian, object, and unknown dtypes.
+	pub fun FromNpyDescr(descr: String) -> DType ! TensorError {
+		if descr == "<f4" {
+			return .Ok(.F32)
+		}
+		if descr == "<f8" {
+			return .Ok(.F64)
+		}
+		if descr == "<i8" {
+			return .Ok(.I64)
+		}
+		if descr == "|u1" || descr == "<u1" || descr == ">u1" {
+			return .Ok(.U8)
+		}
+		.Err(TensorError.New(.UnsupportedDType, "unsupported npy dtype descr: " + descr))
+	}
+}

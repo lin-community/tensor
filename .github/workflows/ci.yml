@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.22.0-rc.1"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_VERSION = "0.22.0-rc.1"
+          $env:LIN_NO_MODIFY_PATH = "1"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify Lin version
+        run: lin --version
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check (native)
+        run: |
+          lin check --deny-warnings --include-tests .
+          lin check --deny-warnings --include-tests src/core
+          lin check --deny-warnings --include-tests src/ops
+          lin check --deny-warnings --include-tests src/linalg
+          lin check --deny-warnings --include-tests src/nn
+          lin check --deny-warnings --include-tests src/codec
+
+      - name: Type check (x86_64-linux & wasm32-wasi)
+        if: runner.os == 'Linux'
+        run: |
+          for target in x86_64-linux wasm32-wasi; do
+            for pkg in . src/core src/ops src/linalg src/nn src/codec; do
+              lin check --deny-warnings --include-tests --target "$target" "$pkg"
+            done
+          done
+
+      - name: Run tests
+        run: lin test --no-cache -v ./...
+
+      - name: Race tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v ./...

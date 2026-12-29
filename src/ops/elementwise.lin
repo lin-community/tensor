@@ -1,0 +1,618 @@
+//! Broadcast-aware elementwise binary, scalar, and unary math operations (`tensor.ops`).
+
+import core.math
+import tensor.core
+
+/// Numerically stable hyperbolic tangent `tanh(x)` without intermediate overflow.
+pub fun TanhF64(x: F64) -> F64 {
+	if math.IsNaN(x) {
+		return x
+	}
+	if x >= 20.0 {
+		return 1.0
+	}
+	if x <= -20.0 {
+		return -1.0
+	}
+	if x >= 0.0 {
+		let e = math.Exp(-2.0 * x)
+		return (1.0 - e) / (1.0 + e)
+	}
+	let e = math.Exp(2.0 * x)
+	(e - 1.0) / (e + 1.0)
+}
+
+enum BinaryOp {
+	Add
+	Sub
+	Mul
+	Div
+	Pow
+}
+
+fun ApplyBinaryF64(op: BinaryOp, a: F64, b: F64) -> F64 {
+	match op {
+		.Add => a + b
+		.Sub => a - b
+		.Mul => a * b
+		.Div => a / b
+		.Pow => math.Pow(a, b)
+	}
+}
+
+fun ApplyBinaryI64(op: BinaryOp, a: I64, b: I64) -> I64 ! core.TensorError {
+	match op {
+		.Add => .Ok(a + b)
+		.Sub => .Ok(a - b)
+		.Mul => .Ok(a * b)
+		.Div => {
+			if b == 0 {
+				return .Err(core.TensorError.New(.NumericError, "integer division by zero"))
+			}
+			.Ok(a / b)
+		}
+		.Pow => {
+			if b < 0 {
+				return .Err(core.TensorError.New(.NumericError, "negative exponent for I64 Pow"))
+			}
+			var base = a
+			var exp = b
+			var res: I64 = 1
+			for exp > 0 {
+				if (exp & 1) != 0 {
+					res *= base
+				}
+				exp = exp >> 1
+				if exp > 0 {
+					base *= base
+				}
+			}
+			.Ok(res)
+		}
+	}
+}
+
+fun ApplyBinaryU8(op: BinaryOp, a: U8, b: U8) -> U8 ! core.TensorError {
+	match op {
+		.Add => .Ok(a + b)
+		.Sub => .Ok(a - b)
+		.Mul => .Ok(a * b)
+		.Div => {
+			if b == 0u8 {
+				return .Err(core.TensorError.New(.NumericError, "unsigned integer division by zero"))
+			}
+			.Ok(a / b)
+		}
+		.Pow => .Ok(math.Pow(a as F64, b as F64) as U8)
+	}
+}
+
+fun EvalBinary(a: core.Tensor, b: core.Tensor, op: BinaryOp) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != b.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "dtype mismatch in binary op: " + dtype.Name() + " vs " + b.DType().Name()))
+	}
+	let outShape = try core.BroadcastShapes(a.Shape(), b.Shape())
+	let n = try core.NumEl(outShape)
+	let outStrides = try core.DefaultStrides(outShape)
+	if n == 0 {
+		return core.Tensor.FromParts(dtype, outShape, outStrides, 0, core.Storage.Zeros(dtype, 0))
+	}
+
+	// Fast contiguous same-shape path
+	if core.ShapesEqual(a.Shape(), b.Shape()) && a.IsContiguous() && b.IsContiguous() {
+		let offA = a.Offset()
+		let offB = b.Offset()
+		let outStorage = match a.RawStorage() {
+			.F32(sa) => match b.RawStorage() {
+				.F32(sb) => {
+					let dst = List[F32].WithCapacity(n)
+					var i: I64 = 0
+					for i < n {
+						let va = sa[offA + i]
+						let vb = sb[offB + i]
+						let v = match op {
+							.Add => va + vb
+							.Sub => va - vb
+							.Mul => va * vb
+							.Div => va / vb
+							.Pow => math.Pow(va as F64, vb as F64) as F32
+						}
+						dst.Push(v)
+						i += 1
+					}
+					core.Storage.F32(dst)
+				}
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			.F64(sa) => match b.RawStorage() {
+				.F64(sb) => {
+					let dst = List[F64].WithCapacity(n)
+					var i: I64 = 0
+					for i < n {
+						dst.Push(ApplyBinaryF64(op, sa[offA + i], sb[offB + i]))
+						i += 1
+					}
+					core.Storage.F64(dst)
+				}
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			.I64(sa) => match b.RawStorage() {
+				.I64(sb) => {
+					let dst = List[I64].WithCapacity(n)
+					var i: I64 = 0
+					for i < n {
+						let v = try ApplyBinaryI64(op, sa[offA + i], sb[offB + i])
+						dst.Push(v)
+						i += 1
+					}
+					core.Storage.I64(dst)
+				}
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			.U8(sa) => match b.RawStorage() {
+				.U8(sb) => {
+					let dst = List[U8].WithCapacity(n)
+					var i: I64 = 0
+					for i < n {
+						let v = try ApplyBinaryU8(op, sa[offA + i], sb[offB + i])
+						dst.Push(v)
+						i += 1
+					}
+					core.Storage.U8(dst)
+				}
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+		}
+		return core.Tensor.FromParts(dtype, outShape, outStrides, 0, outStorage)
+	}
+
+	// General strided broadcast path using paired N-D odometer
+	let va = try a.BroadcastTo(outShape)
+	let vb = try b.BroadcastTo(outShape)
+	let stA = va.Strides()
+	let stB = vb.Strides()
+	let rank = outShape.Len()
+	let coords = List[I64].WithCapacity(rank)
+	var r: I64 = 0
+	for r < rank {
+		coords.Push(0)
+		r += 1
+	}
+
+	let outStorage = match va.RawStorage() {
+		.F32(sa) => match vb.RawStorage() {
+			.F32(sb) => {
+				let dst = List[F32].WithCapacity(n)
+				var curA = va.Offset()
+				var curB = vb.Offset()
+				var i: I64 = 0
+				for i < n {
+					let xa = sa[curA]
+					let xb = sb[curB]
+					let v = match op {
+						.Add => xa + xb
+						.Sub => xa - xb
+						.Mul => xa * xb
+						.Div => xa / xb
+						.Pow => math.Pow(xa as F64, xb as F64) as F32
+					}
+					dst.Push(v)
+					i += 1
+					if i < n {
+						var axis = rank - 1
+						for axis >= 0 {
+							let next = coords[axis] + 1
+							if next < outShape[axis] {
+								coords[axis] = next
+								curA += stA[axis]
+								curB += stB[axis]
+								break
+							}
+							curA -= coords[axis] * stA[axis]
+							curB -= coords[axis] * stB[axis]
+							coords[axis] = 0
+							axis -= 1
+						}
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(sa) => match vb.RawStorage() {
+			.F64(sb) => {
+				let dst = List[F64].WithCapacity(n)
+				var curA = va.Offset()
+				var curB = vb.Offset()
+				var i: I64 = 0
+				for i < n {
+					dst.Push(ApplyBinaryF64(op, sa[curA], sb[curB]))
+					i += 1
+					if i < n {
+						var axis = rank - 1
+						for axis >= 0 {
+							let next = coords[axis] + 1
+							if next < outShape[axis] {
+								coords[axis] = next
+								curA += stA[axis]
+								curB += stB[axis]
+								break
+							}
+							curA -= coords[axis] * stA[axis]
+							curB -= coords[axis] * stB[axis]
+							coords[axis] = 0
+							axis -= 1
+						}
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.I64(sa) => match vb.RawStorage() {
+			.I64(sb) => {
+				let dst = List[I64].WithCapacity(n)
+				var curA = va.Offset()
+				var curB = vb.Offset()
+				var i: I64 = 0
+				for i < n {
+					let v = try ApplyBinaryI64(op, sa[curA], sb[curB])
+					dst.Push(v)
+					i += 1
+					if i < n {
+						var axis = rank - 1
+						for axis >= 0 {
+							let next = coords[axis] + 1
+							if next < outShape[axis] {
+								coords[axis] = next
+								curA += stA[axis]
+								curB += stB[axis]
+								break
+							}
+							curA -= coords[axis] * stA[axis]
+							curB -= coords[axis] * stB[axis]
+							coords[axis] = 0
+							axis -= 1
+						}
+					}
+				}
+				core.Storage.I64(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.U8(sa) => match vb.RawStorage() {
+			.U8(sb) => {
+				let dst = List[U8].WithCapacity(n)
+				var curA = va.Offset()
+				var curB = vb.Offset()
+				var i: I64 = 0
+				for i < n {
+					let v = try ApplyBinaryU8(op, sa[curA], sb[curB])
+					dst.Push(v)
+					i += 1
+					if i < n {
+						var axis = rank - 1
+						for axis >= 0 {
+							let next = coords[axis] + 1
+							if next < outShape[axis] {
+								coords[axis] = next
+								curA += stA[axis]
+								curB += stB[axis]
+								break
+							}
+							curA -= coords[axis] * stA[axis]
+							curB -= coords[axis] * stB[axis]
+							coords[axis] = 0
+							axis -= 1
+						}
+					}
+				}
+				core.Storage.U8(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+	}
+	core.Tensor.FromParts(dtype, outShape, outStrides, 0, outStorage)
+}
+
+/// Broadcast-aware elementwise addition `a + b`.
+pub fun Add(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	EvalBinary(a, b, .Add)
+}
+
+/// Broadcast-aware elementwise subtraction `a - b`.
+pub fun Sub(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	EvalBinary(a, b, .Sub)
+}
+
+/// Broadcast-aware elementwise multiplication `a * b`.
+pub fun Mul(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	EvalBinary(a, b, .Mul)
+}
+
+/// Broadcast-aware elementwise division `a / b`.
+pub fun Div(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	EvalBinary(a, b, .Div)
+}
+
+/// Broadcast-aware elementwise exponentiation `a ^ b`.
+pub fun Pow(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	EvalBinary(a, b, .Pow)
+}
+
+/// Adds scalar `s` to every element of `a`.
+pub fun AddScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let scalar = try core.Tensor.Full([], s, a.DType())
+	Add(a, scalar)
+}
+
+/// Subtracts scalar `s` from every element of `a`.
+pub fun SubScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let scalar = try core.Tensor.Full([], s, a.DType())
+	Sub(a, scalar)
+}
+
+/// Multiplies every element of `a` by scalar `s`.
+pub fun MulScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let scalar = try core.Tensor.Full([], s, a.DType())
+	Mul(a, scalar)
+}
+
+/// Divides every element of `a` by scalar `s`.
+pub fun DivScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let scalar = try core.Tensor.Full([], s, a.DType())
+	Div(a, scalar)
+}
+
+/// Raises every element of `a` to scalar power `exp`.
+pub fun PowScalar(a: core.Tensor, exp: F64) -> core.Tensor ! core.TensorError {
+	let scalar = try core.Tensor.Full([], exp, a.DType())
+	Pow(a, scalar)
+}
+
+/// Clamps every element of `a` to `[lo, hi]`.
+pub fun Clamp(a: core.Tensor, lo: F64, hi: F64) -> core.Tensor ! core.TensorError {
+	if lo > hi {
+		return .Err(core.TensorError.New(.InvalidShape, "Clamp requires lo <= hi"))
+	}
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	let outStorage = match c.RawStorage() {
+		.F32(src) => {
+			let lo32 = lo as F32
+			let hi32 = hi as F32
+			let dst = List[F32].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				let x = src[i]
+				let v = if x < lo32 {
+					lo32
+				} else if x > hi32 {
+					hi32
+				} else {
+					x
+				}
+				dst.Push(v)
+				i += 1
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.Clamp(src[i], lo, hi))
+				i += 1
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let loI = lo as I64
+			let hiI = hi as I64
+			let dst = List[I64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.ClampI64(src[i], loI, hiI))
+				i += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(src) => {
+			let loU = lo as U8
+			let hiU = hi as U8
+			let dst = List[U8].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				let x = src[i]
+				let v = if x < loU {
+					loU
+				} else if x > hiU {
+					hiU
+				} else {
+					x
+				}
+				dst.Push(v)
+				i += 1
+			}
+			core.Storage.U8(dst)
+		}
+	}
+	core.Tensor.FromParts(c.DType(), sh, st, 0, outStorage)
+}
+
+/// Elementwise negation `-x` (fails on unsigned `U8`).
+pub fun Neg(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype == .U8 {
+		return .Err(core.TensorError.New(.InvalidDType, "cannot negate unsigned U8 tensor"))
+	}
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	let outStorage = match c.RawStorage() {
+		.F32(src) => {
+			let dst = List[F32].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(-src[i])
+				i += 1
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(-src[i])
+				i += 1
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let dst = List[I64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(-src[i])
+				i += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(_) => return .Err(core.TensorError.New(.InvalidDType, "cannot negate unsigned U8 tensor"))
+	}
+	core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+}
+
+/// Elementwise absolute value `|x|`.
+pub fun Abs(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	let outStorage = match c.RawStorage() {
+		.F32(src) => {
+			let dst = List[F32].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.Abs(src[i] as F64) as F32)
+				i += 1
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.Abs(src[i]))
+				i += 1
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let dst = List[I64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.AbsI64(src[i]))
+				i += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(src) => {
+			let dst = List[U8].WithCapacity(n)
+			if n > 0 {
+				dst.AppendSlice(src.AsSlice())
+			}
+			core.Storage.U8(dst)
+		}
+	}
+	core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+}
+
+fun ApplyUnaryFloat(a: core.Tensor, f: (F64) -> F64) -> core.Tensor ! core.TensorError {
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	match c.RawStorage() {
+		.F32(src) => {
+			let dst = List[F32].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i] as F64) as F32)
+				i += 1
+			}
+			core.Tensor.FromParts(.F32, sh, st, 0, core.Storage.F32(dst))
+		}
+		.F64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i]))
+				i += 1
+			}
+			core.Tensor.FromParts(.F64, sh, st, 0, core.Storage.F64(dst))
+		}
+		.I64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i] as F64))
+				i += 1
+			}
+			core.Tensor.FromParts(.F64, sh, st, 0, core.Storage.F64(dst))
+		}
+		.U8(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i] as F64))
+				i += 1
+			}
+			core.Tensor.FromParts(.F64, sh, st, 0, core.Storage.F64(dst))
+		}
+	}
+}
+
+/// Elementwise natural exponential `e^x` (integer inputs promote to `F64`).
+pub fun Exp(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Exp(x))
+}
+
+/// Elementwise natural logarithm `ln(x)` (integer inputs promote to `F64`).
+pub fun Log(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Ln(x))
+}
+
+/// Elementwise square root `sqrt(x)` (integer inputs promote to `F64`).
+pub fun Sqrt(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Sqrt(x))
+}
+
+/// Elementwise sine `sin(x)` (integer inputs promote to `F64`).
+pub fun Sin(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Sin(x))
+}
+
+/// Elementwise cosine `cos(x)` (integer inputs promote to `F64`).
+pub fun Cos(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Cos(x))
+}
+
+/// Elementwise hyperbolic tangent `tanh(x)` (integer inputs promote to `F64`).
+pub fun Tanh(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => TanhF64(x))
+}
+
+/// Elementwise reciprocal `1 / x` (integer inputs promote to `F64`).
+pub fun Reciprocal(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => 1.0 / x)
+}
+
+/// Elementwise square `x * x`.
+pub fun Square(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	Mul(a, a)
+}

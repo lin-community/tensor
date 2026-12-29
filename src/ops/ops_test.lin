@@ -1,0 +1,154 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import tensor.core
+
+fun AssertNear(t: ^testing.Test, actual: F64, expected: F64, tol: F64) {
+	t.Assert(math.Abs(actual - expected) <= tol, "expected " + expected.ToString() + ", got " + actual.ToString())
+}
+
+@Test
+fun TestBroadcastBinaryOps(t: ^testing.Test) {
+	// [2, 1, 3] + [1, 4, 3] -> [2, 4, 3]
+	let a = t.AssertOk(core.Tensor.FromF64([1.0, 2.0, 3.0, 10.0, 20.0, 30.0], [2, 1, 3]))
+	let b = t.AssertOk(core.Tensor.FromF64([0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 4.5, 5.0, 6.0, 6.5, 7.0], [1, 4, 3]))
+	let sum = t.AssertOk(Add(a, b))
+	t.Assert(core.ShapesEqual(sum.Shape(), [2, 4, 3]))
+	AssertNear(t, t.AssertOk(sum.GetF64([0, 0, 0])), 1.5, 1e-12)
+	AssertNear(t, t.AssertOk(sum.GetF64([0, 3, 2])), 10.0, 1e-12)
+	AssertNear(t, t.AssertOk(sum.GetF64([1, 2, 1])), 24.5, 1e-12)
+
+	// Scalar + 2-D tensor broadcasting
+	let sc = core.Tensor.ScalarF64(100.0)
+	let mat = t.AssertOk(core.Tensor.FromF64([1.0, 2.0, 3.0, 4.0], [2, 2]))
+	let sub = t.AssertOk(Sub(sc, mat))
+	AssertNear(t, t.AssertOk(sub.GetF64([0, 0])), 99.0, 1e-12)
+	AssertNear(t, t.AssertOk(sub.GetF64([1, 1])), 96.0, 1e-12)
+
+	// Non-contiguous transposed inputs in broadcast Mul/Div
+	let matT = t.AssertOk(mat.Transpose2D())
+	let vec = t.AssertOk(core.Tensor.FromF64([2.0, 5.0], [2]))
+	let prod = t.AssertOk(Mul(matT, vec))
+	// matT = [[1, 3], [2, 4]], * [2, 5] -> [[2, 15], [4, 20]]
+	AssertNear(t, t.AssertOk(prod.GetF64([0, 0])), 2.0, 1e-12)
+	AssertNear(t, t.AssertOk(prod.GetF64([0, 1])), 15.0, 1e-12)
+	AssertNear(t, t.AssertOk(prod.GetF64([1, 0])), 4.0, 1e-12)
+	AssertNear(t, t.AssertOk(prod.GetF64([1, 1])), 20.0, 1e-12)
+
+	let quot = t.AssertOk(Div(prod, vec))
+	AssertNear(t, t.AssertOk(quot.GetF64([0, 1])), 3.0, 1e-12)
+	AssertNear(t, t.AssertOk(quot.GetF64([1, 1])), 4.0, 1e-12)
+
+	// Integer division by zero fails closed
+	let ia = t.AssertOk(core.Tensor.FromI64([10, 20], [2]))
+	let ib = t.AssertOk(core.Tensor.FromI64([2, 0], [2]))
+	let divErr = t.AssertErr(Div(ia, ib))
+	t.Assert(divErr.kind == .NumericError)
+
+	// Incompatible broadcast shape fails
+	let badA = t.AssertOk(core.Zeros([2, 3], .F32))
+	let badB = t.AssertOk(core.Zeros([2, 4], .F32))
+	let brErr = t.AssertErr(Add(badA, badB))
+	t.Assert(brErr.kind == .BroadcastError)
+
+	// DType mismatch fails
+	let f32 = t.AssertOk(core.Ones([2], .F32))
+	let f64 = t.AssertOk(core.Ones([2], .F64))
+	let dtErr = t.AssertErr(Add(f32, f64))
+	t.Assert(dtErr.kind == .InvalidDType)
+}
+
+@Test
+fun TestUnaryMathOps(t: ^testing.Test) {
+	let x = t.AssertOk(core.Tensor.FromF64([-4.0, -1.0, 0.0, 1.0, 4.0], [5]))
+	let neg = t.AssertOk(Neg(x))
+	AssertNear(t, t.AssertOk(neg.GetF64([0])), 4.0, 1e-12)
+	AssertNear(t, t.AssertOk(neg.GetF64([4])), -4.0, 1e-12)
+
+	let ab = t.AssertOk(Abs(x))
+	AssertNear(t, t.AssertOk(ab.GetF64([0])), 4.0, 1e-12)
+	AssertNear(t, t.AssertOk(ab.GetF64([1])), 1.0, 1e-12)
+
+	let pos = t.AssertOk(core.Tensor.FromF64([1.0, 4.0, 9.0, 16.0], [4]))
+	let sq = t.AssertOk(Sqrt(pos))
+	AssertNear(t, t.AssertOk(sq.GetF64([0])), 1.0, 1e-12)
+	AssertNear(t, t.AssertOk(sq.GetF64([1])), 2.0, 1e-12)
+	AssertNear(t, t.AssertOk(sq.GetF64([2])), 3.0, 1e-12)
+	AssertNear(t, t.AssertOk(sq.GetF64([3])), 4.0, 1e-12)
+
+	let ex = t.AssertOk(Exp(t.AssertOk(core.Tensor.FromF64([0.0, 1.0, 2.0], [3]))))
+	let lg = t.AssertOk(Log(ex))
+	AssertNear(t, t.AssertOk(lg.GetF64([0])), 0.0, 1e-12)
+	AssertNear(t, t.AssertOk(lg.GetF64([1])), 1.0, 1e-12)
+	AssertNear(t, t.AssertOk(lg.GetF64([2])), 2.0, 1e-12)
+
+	let pw = t.AssertOk(Pow(t.AssertOk(core.Tensor.FromF64([2.0, 3.0, 4.0], [3])), t.AssertOk(core.Tensor.FromF64([3.0, 2.0, 0.5], [3]))))
+	AssertNear(t, t.AssertOk(pw.GetF64([0])), 8.0, 1e-12)
+	AssertNear(t, t.AssertOk(pw.GetF64([1])), 9.0, 1e-12)
+	AssertNear(t, t.AssertOk(pw.GetF64([2])), 2.0, 1e-12)
+
+	// U8 negation rejected
+	let u = t.AssertOk(core.Ones([3], .U8))
+	let negErr = t.AssertErr(Neg(u))
+	t.Assert(negErr.kind == .InvalidDType)
+}
+
+@Test
+fun TestAxisReductionsAndWelfordStability(t: ^testing.Test) {
+	// 2x3 matrix [[1, 5, 3], [4, 2, 6]]
+	let m = t.AssertOk(core.Tensor.FromF64([1.0, 5.0, 3.0, 4.0, 2.0, 6.0], [2, 3]))
+
+	// Sum along axis 0 & axis 1, with and without keepDims
+	let s0 = t.AssertOk(Sum(m, 0, false))
+	t.Assert(core.ShapesEqual(s0.Shape(), [3]))
+	AssertNear(t, t.AssertOk(s0.GetF64([0])), 5.0, 1e-12)
+	AssertNear(t, t.AssertOk(s0.GetF64([1])), 7.0, 1e-12)
+	AssertNear(t, t.AssertOk(s0.GetF64([2])), 9.0, 1e-12)
+
+	let s1Keep = t.AssertOk(Sum(m, -1, true))
+	t.Assert(core.ShapesEqual(s1Keep.Shape(), [2, 1]))
+	AssertNear(t, t.AssertOk(s1Keep.GetF64([0, 0])), 9.0, 1e-12)
+	AssertNear(t, t.AssertOk(s1Keep.GetF64([1, 0])), 12.0, 1e-12)
+
+	// Mean
+	let mu1 = t.AssertOk(Mean(m, 1, false))
+	AssertNear(t, t.AssertOk(mu1.GetF64([0])), 3.0, 1e-12)
+	AssertNear(t, t.AssertOk(mu1.GetF64([1])), 4.0, 1e-12)
+
+	// Max, Min, ArgMax
+	let mx = t.AssertOk(Max(m, 1, false))
+	AssertNear(t, t.AssertOk(mx.GetF64([0])), 5.0, 1e-12)
+	AssertNear(t, t.AssertOk(mx.GetF64([1])), 6.0, 1e-12)
+
+	let mn = t.AssertOk(Min(m, 0, true))
+	t.Assert(core.ShapesEqual(mn.Shape(), [1, 3]))
+	AssertNear(t, t.AssertOk(mn.GetF64([0, 0])), 1.0, 1e-12)
+	AssertNear(t, t.AssertOk(mn.GetF64([0, 1])), 2.0, 1e-12)
+	AssertNear(t, t.AssertOk(mn.GetF64([0, 2])), 3.0, 1e-12)
+
+	let am = t.AssertOk(ArgMax(m, 1, false))
+	t.Assert(am.DType() == .I64)
+	t.Equal(t.AssertOk(am.GetI64([0])), 1)
+	t.Equal(t.AssertOk(am.GetI64([1])), 2)
+
+	// Reduction on non-contiguous transposed view
+	let mT = t.AssertOk(m.Transpose2D())
+	let amT = t.AssertOk(ArgMax(mT, 0, false))
+	t.Equal(t.AssertOk(amT.GetI64([0])), 1)
+	t.Equal(t.AssertOk(amT.GetI64([1])), 2)
+
+	// Welford Var numerical stability with large offset (naive E[X^2] - E[X]^2 loses precision here!)
+	let big = t.AssertOk(core.Tensor.FromF64([1.0e9 + 1.0, 1.0e9 + 2.0, 1.0e9 + 3.0], [3]))
+	let vPop = t.AssertOk(Var(big, 0, false, false))
+	let vUnb = t.AssertOk(Var(big, 0, false, true))
+	AssertNear(t, t.AssertOk(vPop.ItemF64()), 2.0 / 3.0, 1e-9)
+	AssertNear(t, t.AssertOk(vUnb.ItemF64()), 1.0, 1e-9)
+
+	// Global reductions
+	AssertNear(t, SumAll(m), 21.0, 1e-12)
+	AssertNear(t, t.AssertOk(MeanAll(m)), 3.5, 1e-12)
+	AssertNear(t, t.AssertOk(MaxAll(m)), 6.0, 1e-12)
+	AssertNear(t, t.AssertOk(MinAll(m)), 1.0, 1e-12)
+	t.Equal(t.AssertOk(ArgMaxAll(m)), 5)
+}

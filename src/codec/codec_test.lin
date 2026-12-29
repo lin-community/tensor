@@ -1,0 +1,298 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import tensor.core
+
+fun BuildRawSafetensors(headerJson: String, payload: Slice[U8]) -> List[U8] {
+	let hb = headerJson.Bytes()
+	let out = List[U8].WithCapacity(8 + hb.Len() + payload.Len())
+	PushU64LE(out, hb.Len() as U64)
+	out.AppendSlice(hb)
+	if payload.Len() > 0 {
+		out.AppendSlice(payload)
+	}
+	out
+}
+
+fun BuildRawNpyV1(headerStr: String, payload: Slice[U8]) -> List[U8] {
+	let hb = headerStr.Bytes()
+	let out = List[U8].WithCapacity(10 + hb.Len() + payload.Len())
+	out.Push(0x93u8)
+	out.Push(b'N')
+	out.Push(b'U')
+	out.Push(b'M')
+	out.Push(b'P')
+	out.Push(b'Y')
+	out.Push(1u8)
+	out.Push(0u8)
+	PushU16LE(out, hb.Len() as U16)
+	out.AppendSlice(hb)
+	if payload.Len() > 0 {
+		out.AppendSlice(payload)
+	}
+	out
+}
+
+@Test
+fun TestSafetensorsRoundTripAllDTypesAndMetadata(t: ^testing.Test) {
+	let f32 = t.AssertOk(core.Tensor.FromF32([-1.5f32, 0.0f32, 3.25f32, 42.125f32], [2, 2]))
+	// Also test non-contiguous transposed view encoding!
+	let f64Base = t.AssertOk(core.Tensor.FromF64([1.1, 2.2, 3.3, 4.4, 5.5, 6.6], [2, 3]))
+	let f64T = t.AssertOk(f64Base.Transpose2D())
+	let i64 = t.AssertOk(core.Tensor.FromI64([-9223372036854775800, 0, 123456789012345], [3]))
+	let u8t = t.AssertOk(core.Tensor.FromU8([0u8, 127u8, 255u8], [1, 3]))
+	let scalar = core.Tensor.ScalarF64(3.141592653589793)
+	let empty = t.AssertOk(core.Zeros([0, 4], .F32))
+
+	let tensors = Map[String, core.Tensor].New()
+	tensors.Set("w_f32", f32)
+	tensors.Set("w_f64_t", f64T)
+	tensors.Set("idx_i64", i64)
+	tensors.Set("mask_u8", u8t)
+	tensors.Set("bias_scalar", scalar)
+	tensors.Set("empty_f32", empty)
+
+	let meta = Map[String, String].New()
+	meta.Set("format", "pt")
+	meta.Set("author", "lin-tensor")
+
+	let encoded = t.AssertOk(EncodeSafetensorsWithMetadata(tensors, meta))
+	let decoded = t.AssertOk(DecodeSafetensors(encoded.AsSlice()))
+
+	t.Equal(decoded.metadata.Get("format") ?? "", "pt")
+	t.Equal(decoded.metadata.Get("author") ?? "", "lin-tensor")
+	t.Equal(decoded.tensors.Len(), 6)
+
+	let df32 = t.AssertSome(decoded.tensors.Get("w_f32"))
+	t.Assert(df32.DType() == .F32)
+	t.Assert(core.ShapesEqual(df32.Shape(), [2, 2]))
+	t.Equal(t.AssertOk(df32.GetF32([0, 0])), -1.5f32)
+	t.Equal(t.AssertOk(df32.GetF32([1, 1])), 42.125f32)
+
+	let df64 = t.AssertSome(decoded.tensors.Get("w_f64_t"))
+	t.Assert(df64.DType() == .F64)
+	t.Assert(core.ShapesEqual(df64.Shape(), [3, 2]))
+	// f64T[2, 0] == f64Base[0, 2] == 3.3; f64T[1, 1] == f64Base[1, 1] == 5.5
+	t.Assert(math.Abs(t.AssertOk(df64.GetF64([2, 0])) - 3.3) <= 1e-15)
+	t.Assert(math.Abs(t.AssertOk(df64.GetF64([1, 1])) - 5.5) <= 1e-15)
+
+	let di64 = t.AssertSome(decoded.tensors.Get("idx_i64"))
+	t.Equal(t.AssertOk(di64.GetI64([0])), -9223372036854775800)
+	t.Equal(t.AssertOk(di64.GetI64([2])), 123456789012345)
+
+	let du8 = t.AssertSome(decoded.tensors.Get("mask_u8"))
+	t.Equal(t.AssertOk(du8.GetU8([0, 2])), 255u8)
+
+	let dsc = t.AssertSome(decoded.tensors.Get("bias_scalar"))
+	t.Assert(dsc.IsScalar())
+	t.Assert(math.Abs(t.AssertOk(dsc.ItemF64()) - 3.141592653589793) <= 1e-15)
+
+	let dempty = t.AssertSome(decoded.tensors.Get("empty_f32"))
+	t.Assert(core.ShapesEqual(dempty.Shape(), [0, 4]))
+	t.Equal(dempty.NumEl(), 0)
+}
+
+@Test
+fun TestSafetensorsRejectsMaliciousAndCorruptedHeaders(t: ^testing.Test) {
+	// 1. Truncated (< 8 bytes)
+	let tiny: List[U8] = [1u8, 2u8, 3u8]
+	let e1 = t.AssertErr(DecodeSafetensors(tiny.AsSlice()))
+	t.Assert(e1.kind == .CorruptedHeader)
+
+	// 2. Huge header length (u64::MAX / overflow attack)
+	let hugeLen = List[U8].WithCapacity(16)
+	PushU64LE(hugeLen, 0xFFFFFFFFFFFFFFFFu64)
+	hugeLen.Push(b'{')
+	hugeLen.Push(b'}')
+	let e2 = t.AssertErr(DecodeSafetensors(hugeLen.AsSlice()))
+	t.Assert(e2.kind == .CorruptedHeader)
+
+	// 3. Header length exceeds file length
+	let truncHdr = List[U8].WithCapacity(12)
+	PushU64LE(truncHdr, 100u64)
+	truncHdr.Push(b'{')
+	truncHdr.Push(b'}')
+	let e3 = t.AssertErr(DecodeSafetensors(truncHdr.AsSlice()))
+	t.Assert(e3.kind == .CorruptedHeader)
+
+	// 4. Overlapping tensor buffers!
+	let payload16 = List[U8].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		payload16.Push(0u8)
+		i += 1
+	}
+	let overlapHdr = #"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,12]},"b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}"#
+	let overlapRaw = BuildRawSafetensors(overlapHdr, payload16.AsSlice())
+	let e4 = t.AssertErr(DecodeSafetensors(overlapRaw.AsSlice()))
+	t.Assert(e4.kind == .OverlappingBuffers)
+
+	// 5. Offset out of bounds (end > payloadLen)
+	let oobHdr = #"{"a":{"dtype":"F32","shape":[5],"data_offsets":[0,20]}}"#
+	let oobRaw = BuildRawSafetensors(oobHdr, payload16.AsSlice())
+	let e5 = t.AssertErr(DecodeSafetensors(oobRaw.AsSlice()))
+	t.Assert(e5.kind == .OffsetOutOfBounds)
+
+	// 6. Inverted range (begin > end)
+	let invHdr = #"{"a":{"dtype":"F32","shape":[0],"data_offsets":[8,4]}}"#
+	let invRaw = BuildRawSafetensors(invHdr, payload16.AsSlice())
+	let e6 = t.AssertErr(DecodeSafetensors(invRaw.AsSlice()))
+	t.Assert(e6.kind == .OffsetOutOfBounds)
+
+	// 7. Shape overflow attack
+	let ovfHdr = #"{"a":{"dtype":"F64","shape":[1000000000,1000000000,1000],"data_offsets":[0,0]}}"#
+	let emptyBytes: List[U8] = []
+	let ovfRaw = BuildRawSafetensors(ovfHdr, emptyBytes.AsSlice())
+	let e7 = t.AssertErr(DecodeSafetensors(ovfRaw.AsSlice()))
+	t.Assert(e7.kind == .Overflow)
+
+	// 8. Unsupported dtype
+	let dtHdr = #"{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#
+	let raw4: List[U8] = [0u8, 0u8, 0u8, 0u8]
+	let dtRaw = BuildRawSafetensors(dtHdr, raw4.AsSlice())
+	let e8 = t.AssertErr(DecodeSafetensors(dtRaw.AsSlice()))
+	t.Assert(e8.kind == .UnsupportedDType)
+
+	// 9. Trailing unreferenced bytes in payload
+	let trailHdr = #"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#
+	let trailRaw = BuildRawSafetensors(trailHdr, raw4.AsSlice())
+	let e9 = t.AssertErr(DecodeSafetensors(trailRaw.AsSlice()))
+	t.Assert(e9.kind == .InvalidFormat)
+
+	// 10. Invalid UTF-8 bytes in header
+	let badUtf8 = List[U8].WithCapacity(12)
+	PushU64LE(badUtf8, 4u64)
+	badUtf8.Push(0xFFu8)
+	badUtf8.Push(0xFEu8)
+	badUtf8.Push(0x80u8)
+	badUtf8.Push(0x81u8)
+	let e10 = t.AssertErr(DecodeSafetensors(badUtf8.AsSlice()))
+	t.Assert(e10.kind == .CorruptedHeader)
+}
+
+@Test
+fun TestNpyRoundTripAllDTypesAndFortranOrder(t: ^testing.Test) {
+	// C-order round-trips across all 4 dtypes + 0-D scalar + 1-D + 3-D
+	let t32 = t.AssertOk(core.Tensor.FromF32([1.25f32, -2.5f32, 3.75f32, 4.0f32, 5.5f32, 6.25f32], [2, 3]))
+	let b32 = t.AssertOk(EncodeNpy(t32))
+	// Verify 64-byte alignment of v1.0 header
+	let hLen32 = ReadU16LE(b32.AsSlice(), 8) as I64
+	t.Equal((10 + hLen32) % 64, 0)
+	let d32 = t.AssertOk(DecodeNpy(b32.AsSlice()))
+	t.Assert(d32.DType() == .F32)
+	t.Assert(core.ShapesEqual(d32.Shape(), [2, 3]))
+	t.Equal(t.AssertOk(d32.GetF32([1, 2])), 6.25f32)
+
+	let t64 = t.AssertOk(core.Arange(0.0, 24.0, 1.0, .F64))
+	let t64_3d = t.AssertOk(t64.Reshape([2, 3, 4]))
+	let b64C = t.AssertOk(EncodeNpy(t64_3d))
+	let d64C = t.AssertOk(DecodeNpy(b64C.AsSlice()))
+	t.Assert(core.ShapesEqual(d64C.Shape(), [2, 3, 4]))
+	t.Equal(t.AssertOk(d64C.GetF64([1, 2, 3])), 23.0)
+
+	// Fortran-order encode & decode on 3-D tensor: verify EVERY (i, j, k) matches!
+	let b64F = t.AssertOk(EncodeNpyFortran(t64_3d))
+	let d64F = t.AssertOk(DecodeNpy(b64F.AsSlice()))
+	t.Assert(core.ShapesEqual(d64F.Shape(), [2, 3, 4]))
+	t.Assert(d64F.IsContiguous())
+	var i: I64 = 0
+	for i < 2 {
+		var j: I64 = 0
+		for j < 3 {
+			var k: I64 = 0
+			for k < 4 {
+				t.Equal(t.AssertOk(d64F.GetF64([i, j, k])), t.AssertOk(t64_3d.GetF64([i, j, k])))
+				k += 1
+			}
+			j += 1
+		}
+		i += 1
+	}
+
+	// I64 1-D (single-element shape tuple `(N,)`)
+	let ti = t.AssertOk(core.Tensor.FromI64([-42, 0, 999999999999], [3]))
+	let bi = t.AssertOk(EncodeNpy(ti))
+	let di = t.AssertOk(DecodeNpy(bi.AsSlice()))
+	t.Assert(di.DType() == .I64)
+	t.Equal(t.AssertOk(di.GetI64([0])), -42)
+	t.Equal(t.AssertOk(di.GetI64([2])), 999999999999)
+
+	// U8 0-D scalar `()`
+	let tu = core.Tensor.ScalarU8(199u8)
+	let bu = t.AssertOk(EncodeNpy(tu))
+	let du = t.AssertOk(DecodeNpy(bu.AsSlice()))
+	t.Assert(du.DType() == .U8)
+	t.Assert(du.IsScalar())
+	t.Equal(t.AssertOk(du.ItemU8()), 199u8)
+}
+
+@Test
+fun TestNpyRejectsCorruptedAndMaliciousInputs(t: ^testing.Test) {
+	let empty: List[U8] = []
+
+	// 1. Bad magic
+	let badMagic = "NOTNPY0123456789".Bytes()
+	let e1 = t.AssertErr(DecodeNpy(badMagic))
+	t.Assert(e1.kind == .InvalidFormat)
+
+	// 2. Unsupported version 3.0
+	let v3: List[U8] = [
+		0x93u8,
+		b'N',
+		b'U',
+		b'M',
+		b'P',
+		b'Y',
+		3u8,
+		0u8,
+		4u8,
+		0u8,
+		b'{',
+		b'}',
+		b' ',
+		b'\n',
+	]
+	let e2 = t.AssertErr(DecodeNpy(v3.AsSlice()))
+	t.Assert(e2.kind == .InvalidFormat)
+
+	// 3. Object pickle dtype attack (`|O`) rejected fail-closed
+	let objRaw = BuildRawNpyV1("{'descr': '|O', 'fortran_order': False, 'shape': (1,), }\n", empty.AsSlice())
+	let e3 = t.AssertErr(DecodeNpy(objRaw.AsSlice()))
+	t.Assert(e3.kind == .UnsupportedDType)
+
+	// 4. Big-endian float rejected fail-closed
+	let beRaw = BuildRawNpyV1("{'descr': '>f4', 'fortran_order': False, 'shape': (0,), }\n", empty.AsSlice())
+	let e4 = t.AssertErr(DecodeNpy(beRaw.AsSlice()))
+	t.Assert(e4.kind == .UnsupportedDType)
+
+	// 5. Missing trailing newline
+	let noNl = BuildRawNpyV1("{'descr': '|u1', 'fortran_order': False, 'shape': (0,), }", empty.AsSlice())
+	let e5 = t.AssertErr(DecodeNpy(noNl.AsSlice()))
+	t.Assert(e5.kind == .CorruptedHeader)
+
+	// 6. Malformed 1-D shape tuple missing comma `(3)`
+	let raw3: List[U8] = [1u8, 2u8, 3u8]
+	let badTuple = BuildRawNpyV1("{'descr': '|u1', 'fortran_order': False, 'shape': (3), }\n", raw3.AsSlice())
+	let e6 = t.AssertErr(DecodeNpy(badTuple.AsSlice()))
+	t.Assert(e6.kind == .CorruptedHeader)
+
+	// 7. Truncated payload
+	let truncPayload = BuildRawNpyV1("{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }\n", raw3.AsSlice())
+	let e7 = t.AssertErr(DecodeNpy(truncPayload.AsSlice()))
+	t.Assert(e7.kind == .InvalidFormat)
+
+	// 8. Trailing garbage bytes
+	let trailBytes: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	let trailNpy = BuildRawNpyV1("{'descr': '|u1', 'fortran_order': False, 'shape': (2,), }\n", trailBytes.AsSlice())
+	let e8 = t.AssertErr(DecodeNpy(trailNpy.AsSlice()))
+	t.Assert(e8.kind == .InvalidFormat)
+
+	// 9. Shape overflow
+	let ovfNpy = BuildRawNpyV1(
+		"{'descr': '<f8', 'fortran_order': False, 'shape': (1000000000, 1000000000, 100), }\n",
+		empty.AsSlice(),
+	)
+	let e9 = t.AssertErr(DecodeNpy(ovfNpy.AsSlice()))
+	t.Assert(e9.kind == .Overflow)
+}

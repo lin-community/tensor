@@ -1,0 +1,202 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+import tensor.core
+import tensor.ops
+
+fun AssertClose(t: ^testing.Test, actual: F64, expected: F64, tol: F64) {
+	t.Assert(math.Abs(actual - expected) <= tol, "expected " + expected.ToString() + ", got " + actual.ToString())
+}
+
+@Test
+fun TestSoftmaxNumericalStability(t: ^testing.Test) {
+	// Huge positive logits would overflow exp(1000) without max subtraction!
+	let huge = t.AssertOk(core.Tensor.FromF64([1000.0, 1001.0, 1002.0, -1000.0, -999.0, -998.0], [2, 3]))
+	let sm = t.AssertOk(Softmax(huge, -1))
+	let lsm = t.AssertOk(LogSoftmax(huge, -1))
+
+	// Both rows have identical spacing [0, 1, 2], so probabilities must match and sum to 1.0
+	let e0 = 1.0
+	let e1 = math.Exp(1.0)
+	let e2 = math.Exp(2.0)
+	let z = e0 + e1 + e2
+	let expected: List[F64] = [e0 / z, e1 / z, e2 / z]
+
+	var row: I64 = 0
+	for row < 2 {
+		var rowSum: F64 = 0.0
+		var col: I64 = 0
+		for col < 3 {
+			let p = t.AssertOk(sm.GetF64([row, col]))
+			let lp = t.AssertOk(lsm.GetF64([row, col]))
+			t.Assert(math.IsFinite(p))
+			t.Assert(math.IsFinite(lp))
+			AssertClose(t, p, expected[col], 1e-12)
+			AssertClose(t, math.Exp(lp), p, 1e-12)
+			rowSum += p
+			col += 1
+		}
+		AssertClose(t, rowSum, 1.0, 1e-12)
+		row += 1
+	}
+
+	// Verify Softmax along axis 0 on 2-D matrix
+	let sm0 = t.AssertOk(Softmax(t.AssertOk(core.Tensor.FromF64([1.0, 2.0, 1.0, 2.0], [2, 2])), 0))
+	AssertClose(t, t.AssertOk(sm0.GetF64([0, 0])), 0.5, 1e-12)
+	AssertClose(t, t.AssertOk(sm0.GetF64([1, 1])), 0.5, 1e-12)
+}
+
+@Test
+fun TestActivations(t: ^testing.Test) {
+	let x = t.AssertOk(core.Tensor.FromF64([-2.0, -0.5, 0.0, 0.5, 2.0], [5]))
+
+	let r = t.AssertOk(ReLU(x))
+	AssertClose(t, t.AssertOk(r.GetF64([0])), 0.0, 1e-12)
+	AssertClose(t, t.AssertOk(r.GetF64([4])), 2.0, 1e-12)
+
+	let lr = t.AssertOk(LeakyReLU(x, 0.1))
+	AssertClose(t, t.AssertOk(lr.GetF64([0])), -0.2, 1e-12)
+	AssertClose(t, t.AssertOk(lr.GetF64([4])), 2.0, 1e-12)
+
+	// Sigmoid & Tanh extreme stability (no NaN / Inf at +-1000)
+	let ext = t.AssertOk(core.Tensor.FromF64([-1000.0, 0.0, 1000.0], [3]))
+	let sig = t.AssertOk(Sigmoid(ext))
+	AssertClose(t, t.AssertOk(sig.GetF64([0])), 0.0, 1e-12)
+	AssertClose(t, t.AssertOk(sig.GetF64([1])), 0.5, 1e-12)
+	AssertClose(t, t.AssertOk(sig.GetF64([2])), 1.0, 1e-12)
+
+	let th = t.AssertOk(Tanh(ext))
+	AssertClose(t, t.AssertOk(th.GetF64([0])), -1.0, 1e-12)
+	AssertClose(t, t.AssertOk(th.GetF64([1])), 0.0, 1e-12)
+	AssertClose(t, t.AssertOk(th.GetF64([2])), 1.0, 1e-12)
+
+	// GELU exact vs known reference values (including x=5.0 exercising ErfF64 continued-fraction branch)
+	let gx = t.AssertOk(core.Tensor.FromF64([-3.0, -1.0, 0.0, 1.0, 3.0, 5.0], [6]))
+	let ge = t.AssertOk(GELU(gx))
+	let gt = t.AssertOk(GELUTanh(gx))
+	AssertClose(t, t.AssertOk(ge.GetF64([0])), -0.00404969409489031, 1e-12)
+	AssertClose(t, t.AssertOk(ge.GetF64([1])), -0.15865525393145707, 1e-12)
+	AssertClose(t, t.AssertOk(ge.GetF64([2])), 0.0, 1e-12)
+	AssertClose(t, t.AssertOk(ge.GetF64([3])), 0.8413447460685429, 1e-12)
+	AssertClose(t, t.AssertOk(ge.GetF64([4])), 2.99595030590511, 1e-12)
+	AssertClose(t, t.AssertOk(ge.GetF64([5])), 4.999998566742141, 1e-12)
+	// Tanh approx within 5e-4 of exact GELU
+	AssertClose(t, t.AssertOk(gt.GetF64([3])), t.AssertOk(ge.GetF64([3])), 5e-4)
+
+	// SiLU: SiLU(0) = 0, SiLU(1) = 1 / (1 + e^-1) ~= 0.7310585786300049
+	let si = t.AssertOk(SiLU(gx))
+	AssertClose(t, t.AssertOk(si.GetF64([2])), 0.0, 1e-12)
+	AssertClose(t, t.AssertOk(si.GetF64([3])), 0.7310585786300049, 1e-12)
+}
+
+@Test
+fun TestLayerNormAndRMSNorm(t: ^testing.Test) {
+	let x = t.AssertOk(core.Tensor.FromF64([1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0], [2, 4]))
+
+	// LayerNorm without affine params -> each row has mean 0 and population var 1
+	let ln = t.AssertOk(LayerNorm(x, .None, .None, 1e-12))
+	let means = t.AssertOk(ops.Mean(ln, -1, false))
+	let vars = t.AssertOk(ops.Var(ln, -1, false, false))
+	AssertClose(t, t.AssertOk(means.GetF64([0])), 0.0, 1e-9)
+	AssertClose(t, t.AssertOk(means.GetF64([1])), 0.0, 1e-9)
+	AssertClose(t, t.AssertOk(vars.GetF64([0])), 1.0, 1e-9)
+	AssertClose(t, t.AssertOk(vars.GetF64([1])), 1.0, 1e-9)
+
+	// LayerNorm with weight and bias
+	let w = t.AssertOk(core.Tensor.FromF64([2.0, 2.0, 2.0, 2.0], [4]))
+	let b = t.AssertOk(core.Tensor.FromF64([0.5, 0.5, 0.5, 0.5], [4]))
+	let lnAff = t.AssertOk(LayerNorm(x, .Some(w), .Some(b), 1e-12))
+	AssertClose(t, t.AssertOk(lnAff.GetF64([0, 0])), t.AssertOk(ln.GetF64([0, 0])) * 2.0 + 0.5, 1e-9)
+
+	// RMSNorm -> mean of squares of each normalized row equals 1.0
+	let rms = t.AssertOk(RMSNorm(x, .None, 1e-12))
+	let sq = t.AssertOk(ops.Square(rms))
+	let rmsSqMean = t.AssertOk(ops.Mean(sq, -1, false))
+	AssertClose(t, t.AssertOk(rmsSqMean.GetF64([0])), 1.0, 1e-9)
+	AssertClose(t, t.AssertOk(rmsSqMean.GetF64([1])), 1.0, 1e-9)
+}
+
+@Test
+fun TestCrossEntropyAndEmbeddingLookup(t: ^testing.Test) {
+	// CrossEntropyLoss with 2 samples, 3 classes
+	let logits = t.AssertOk(core.Tensor.FromF64([2.0, 1.0, 0.1, 0.5, 2.5, 0.3], [2, 3]))
+	let targets = t.AssertOk(core.Tensor.FromI64([0, 1], [2]))
+	let loss = t.AssertOk(CrossEntropyLoss(logits, targets))
+	t.Assert(loss.IsScalar())
+
+	// Reference manual calculation using LogSoftmax
+	let lsm = t.AssertOk(LogSoftmax(logits, -1))
+	let expected = -(t.AssertOk(lsm.GetF64([0, 0])) + t.AssertOk(lsm.GetF64([1, 1]))) / 2.0
+	AssertClose(t, t.AssertOk(loss.ItemF64()), expected, 1e-12)
+
+	// Out-of-bounds target rejected
+	let badTarget = t.AssertOk(core.Tensor.FromI64([0, 5], [2]))
+	let ceErr = t.AssertErr(CrossEntropyLoss(logits, badTarget))
+	t.Assert(ceErr.kind == .IndexOutOfBounds)
+
+	// EmbeddingLookup: table [4, 3], indices [2, 2] -> [2, 2, 3]
+	let table = t.AssertOk(core.Arange(0.0, 12.0, 1.0, .F64))
+	let table2d = t.AssertOk(table.Reshape([4, 3]))
+	let idx = t.AssertOk(core.Tensor.FromI64([3, 0, 2, 1], [2, 2]))
+	let emb = t.AssertOk(EmbeddingLookup(table2d, idx))
+	t.Assert(core.ShapesEqual(emb.Shape(), [2, 2, 3]))
+	// Token 3 -> [9, 10, 11], token 1 -> [3, 4, 5]
+	AssertClose(t, t.AssertOk(emb.GetF64([0, 0, 0])), 9.0, 1e-12)
+	AssertClose(t, t.AssertOk(emb.GetF64([0, 0, 2])), 11.0, 1e-12)
+	AssertClose(t, t.AssertOk(emb.GetF64([1, 1, 1])), 4.0, 1e-12)
+
+	// Negative / OOB embedding index rejected
+	let badIdx = t.AssertOk(core.Tensor.FromI64([0, -1], [2]))
+	let embErr = t.AssertErr(EmbeddingLookup(table2d, badIdx))
+	t.Assert(embErr.kind == .IndexOutOfBounds)
+}
+
+@Test
+fun TestScaledDotProductAttentionAndCausalIsolation(t: ^testing.Test) {
+	// Multi-head 4-D attention [B=1, H=2, S=4, D=2]
+	let q = t.AssertOk(core.Tensor.FromF64([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.2, 0.8, 0.9, 0.1, 0.3, 0.7, 0.4, 0.6], [1, 2, 4, 2]))
+	let k = q.Clone()
+	let v1 = t.AssertOk(core.Tensor.FromF64(
+		[1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0, 5.0, 50.0, 6.0, 60.0, 7.0, 70.0, 8.0, 80.0],
+		[1, 2, 4, 2],
+	))
+
+	// Non-causal attention succeeds and preserves shape
+	let out = t.AssertOk(ScaledDotProductAttention(q, k, v1, .None, false))
+	t.Assert(core.ShapesEqual(out.Shape(), [1, 2, 4, 2]))
+
+	// Causal attention: token 0 attends ONLY to token 0 -> output[0, h, 0, :] MUST equal v[0, h, 0, :]!
+	let causal1 = t.AssertOk(ScaledDotProductAttention(q, k, v1, .None, true))
+	AssertClose(t, t.AssertOk(causal1.GetF64([0, 0, 0, 0])), 1.0, 1e-12)
+	AssertClose(t, t.AssertOk(causal1.GetF64([0, 0, 0, 1])), 10.0, 1e-12)
+	AssertClose(t, t.AssertOk(causal1.GetF64([0, 1, 0, 0])), 5.0, 1e-12)
+	AssertClose(t, t.AssertOk(causal1.GetF64([0, 1, 0, 1])), 50.0, 1e-12)
+
+	// Mutating future token (index 3) in V must NOT change outputs at earlier positions (0, 1, 2)!
+	let v2 = v1.Clone()
+	t.AssertOk(v2.SetF64([0, 0, 3, 0], 99999.0))
+	t.AssertOk(v2.SetF64([0, 1, 3, 1], -88888.0))
+	let causal2 = t.AssertOk(ScaledDotProductAttention(q, k, v2, .None, true))
+
+	var h: I64 = 0
+	for h < 2 {
+		var pos: I64 = 0
+		for pos < 3 {
+			var d: I64 = 0
+			for d < 2 {
+				AssertClose(
+					t,
+					t.AssertOk(causal1.GetF64([0, h, pos, d])),
+					t.AssertOk(causal2.GetF64([0, h, pos, d])),
+					1e-12,
+				)
+				d += 1
+			}
+			pos += 1
+		}
+		h += 1
+	}
+	// Position 3 MUST change since it attends to itself
+	t.Assert(math.Abs(t.AssertOk(causal1.GetF64([0, 0, 3, 0])) - t.AssertOk(causal2.GetF64([0, 0, 3, 0]))) > 100.0)
+}

@@ -1,0 +1,206 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun AssertCloseF64(t: ^testing.Test, actual: F64, expected: F64, tol: F64) {
+	t.Assert(math.Abs(actual - expected) <= tol, "expected " + expected.ToString() + ", got " + actual.ToString())
+}
+
+@Test
+fun TestConstructorsAndDTypes(t: ^testing.Test) {
+	// Zeros, Ones, Full across all 4 dtypes
+	let z32 = t.AssertOk(Zeros([2, 3], .F32))
+	t.Assert(z32.DType() == .F32)
+	t.Equal(z32.Rank(), 2)
+	t.Equal(z32.NumEl(), 6)
+	t.Assert(z32.IsContiguous())
+	t.Equal(t.AssertOk(z32.GetF32([1, 2])), 0.0f32)
+
+	let o64 = t.AssertOk(Ones([3, 2], .F64))
+	t.Assert(o64.DType() == .F64)
+	t.Equal(t.AssertOk(o64.GetF64([2, 1])), 1.0)
+
+	let fi = t.AssertOk(Full([2, 2], -7.0, .I64))
+	t.Equal(t.AssertOk(fi.GetI64([0, 1])), -7)
+
+	let fu = t.AssertOk(Full([4], 200.0, .U8))
+	t.Equal(t.AssertOk(fu.GetU8([3])), 200u8)
+
+	// Arange & ArangeI64
+	let ar = t.AssertOk(Arange(1.0, 5.0, 0.5, .F64))
+	t.Equal(ar.NumEl(), 8)
+	AssertCloseF64(t, t.AssertOk(ar.GetF64([0])), 1.0, 1e-12)
+	AssertCloseF64(t, t.AssertOk(ar.GetF64([7])), 4.5, 1e-12)
+
+	let ari = t.AssertOk(ArangeI64(10, 0, -3))
+	let ariList = ari.ToI64List()
+	t.Equal(ariList.Len(), 4)
+	t.Equal(ariList[0], 10)
+	t.Equal(ariList[1], 7)
+	t.Equal(ariList[2], 4)
+	t.Equal(ariList[3], 1)
+
+	// Eye
+	let eye = t.AssertOk(Eye(3, .F64))
+	t.Equal(t.AssertOk(eye.GetF64([0, 0])), 1.0)
+	t.Equal(t.AssertOk(eye.GetF64([0, 1])), 0.0)
+	t.Equal(t.AssertOk(eye.GetF64([2, 2])), 1.0)
+
+	// FromSlice constructors
+	let s64: List[F64] = [1.5, 2.5, 3.5, 4.5]
+	let t64 = t.AssertOk(FromSlice(s64.AsSlice(), [2, 2]))
+	AssertCloseF64(t, t.AssertOk(t64.GetF64([1, 0])), 3.5, 1e-12)
+
+	let s32: List[F32] = [1.0f32, 2.0f32, 3.0f32]
+	let t32 = t.AssertOk(FromSliceF32(s32.AsSlice(), [3]))
+	t.Equal(t.AssertOk(t32.GetF32([2])), 3.0f32)
+
+	let si: List[I64] = [10, 20, 30, 40]
+	let ti = t.AssertOk(FromSliceI64(si.AsSlice(), [2, 2]))
+	t.Equal(t.AssertOk(ti.GetI64([-1, -1])), 40)
+
+	let su: List[U8] = [1u8, 2u8, 255u8]
+	let tu = t.AssertOk(FromSliceU8(su.AsSlice(), [3]))
+	t.Equal(t.AssertOk(tu.GetU8([2])), 255u8)
+}
+
+@Test
+fun TestZeroCopyViewsAndContiguous(t: ^testing.Test) {
+	let base = t.AssertOk(Arange(0.0, 12.0, 1.0, .F64))
+	let mat = t.AssertOk(base.Reshape([3, 4]))
+	t.Assert(mat.IsContiguous())
+	t.Equal(t.AssertOk(mat.GetF64([2, 3])), 11.0)
+
+	// Mutating through reshaped view mutates base storage (proves zero-copy!)
+	t.AssertOk(mat.SetF64([1, 2], 99.0))
+	t.Equal(t.AssertOk(base.GetF64([6])), 99.0)
+	t.AssertOk(base.SetF64([6], 6.0))
+
+	// Zero-copy Transpose makes tensor non-contiguous
+	let tr = t.AssertOk(mat.Transpose(0, 1))
+	t.Assert(!tr.IsContiguous())
+	t.Assert(ShapesEqual(tr.Shape(), [4, 3]))
+	t.Equal(t.AssertOk(tr.GetF64([3, 2])), 11.0)
+	t.Equal(t.AssertOk(tr.GetF64([2, 1])), 6.0)
+
+	// Mutating through transposed view mutates base storage (zero-copy!)
+	t.AssertOk(tr.SetF64([2, 1], 42.0))
+	t.Equal(t.AssertOk(mat.GetF64([1, 2])), 42.0)
+	t.AssertOk(mat.SetF64([1, 2], 6.0))
+
+	// Reshape on non-contiguous view fails closed with NonContiguous
+	let reshapeErr = t.AssertErr(tr.Reshape([12]))
+	t.Assert(reshapeErr.kind == .NonContiguous)
+
+	// Contiguous() materializes a fresh C-order copy that can be reshaped
+	let trC = tr.Contiguous()
+	t.Assert(trC.IsContiguous())
+	let flat = t.AssertOk(trC.Reshape([-1]))
+	t.Equal(flat.NumEl(), 12)
+	// Row 0 of tr is col 0 of mat: [0, 4, 8]
+	t.Equal(t.AssertOk(flat.GetF64([0])), 0.0)
+	t.Equal(t.AssertOk(flat.GetF64([1])), 4.0)
+	t.Equal(t.AssertOk(flat.GetF64([2])), 8.0)
+
+	// Permute on 3-D tensor
+	let t3 = t.AssertOk(base.Reshape([2, 2, 3]))
+	let p = t.AssertOk(t3.Permute([2, 0, 1]))
+	t.Assert(ShapesEqual(p.Shape(), [3, 2, 2]))
+	t.Assert(!p.IsContiguous())
+	t.Equal(t.AssertOk(p.GetF64([2, 1, 1])), t.AssertOk(t3.GetF64([1, 1, 2])))
+
+	// Squeeze & Unsqueeze (zero-copy)
+	let u = t.AssertOk(mat.Unsqueeze(1))
+	t.Assert(ShapesEqual(u.Shape(), [3, 1, 4]))
+	t.Assert(u.IsContiguous())
+	let sq = t.AssertOk(u.Squeeze(1))
+	t.Assert(ShapesEqual(sq.Shape(), [3, 4]))
+	let uNeg = t.AssertOk(mat.Unsqueeze(-1))
+	t.Assert(ShapesEqual(uNeg.Shape(), [3, 4, 1]))
+	let sqAll = uNeg.SqueezeAll()
+	t.Assert(ShapesEqual(sqAll.Shape(), [3, 4]))
+
+	// Squeeze on non-1 axis fails
+	let sqErr = t.AssertErr(mat.Squeeze(0))
+	t.Assert(sqErr.kind == .InvalidShape)
+}
+
+@Test
+fun TestStridedSlicingAndNegativeIndices(t: ^testing.Test) {
+	let base = t.AssertOk(ArangeI64(0, 20, 1))
+	let mat = t.AssertOk(base.Reshape([4, 5]))
+
+	// Slice rows 1..4 step 2, cols 1..5 step 2 -> rows [1, 3], cols [1, 3]
+	let sub = t.AssertOk(mat.Slice([SliceSpec.RangeStep(1, 4, 2), SliceSpec.RangeStep(1, 5, 2)]))
+	t.Assert(ShapesEqual(sub.Shape(), [2, 2]))
+	t.Assert(!sub.IsContiguous())
+	t.Equal(t.AssertOk(sub.GetI64([0, 0])), 6)
+	t.Equal(t.AssertOk(sub.GetI64([0, 1])), 8)
+	t.Equal(t.AssertOk(sub.GetI64([1, 0])), 16)
+	t.Equal(t.AssertOk(sub.GetI64([1, 1])), 18)
+
+	// Zero-copy mutation through strided slice
+	t.AssertOk(sub.SetI64([1, 1], 777))
+	t.Equal(t.AssertOk(mat.GetI64([3, 3])), 777)
+
+	// Index slicing reduces rank and preserves offset contiguity for row selection
+	let row2 = t.AssertOk(mat.Select(0, -2))
+	t.Assert(ShapesEqual(row2.Shape(), [5]))
+	t.Assert(row2.IsContiguous())
+	t.Equal(row2.Offset(), 10)
+	t.Equal(t.AssertOk(row2.GetI64([0])), 10)
+	t.Equal(t.AssertOk(row2.GetI64([4])), 14)
+
+	// Reshape contiguous non-zero-offset view (zero-copy!)
+	let rowSlice = t.AssertOk(mat.Slice([SliceSpec.Range(1, 3), SliceSpec.Full]))
+	t.Assert(rowSlice.IsContiguous())
+	let reshaped = t.AssertOk(rowSlice.Reshape([5, 2]))
+	t.Equal(t.AssertOk(reshaped.GetI64([0, 0])), 5)
+	t.Equal(t.AssertOk(reshaped.GetI64([4, 1])), 14)
+
+	// Invalid slice step
+	let stepErr = t.AssertErr(mat.SliceAxis(0, 0, 4, 0))
+	t.Assert(stepErr.kind == .InvalidShape)
+}
+
+@Test
+fun TestBroadcastingAndValidation(t: ^testing.Test) {
+	// NumPy broadcasting rules
+	let b1 = t.AssertOk(BroadcastShapes([3, 1, 4], [1, 5, 4]))
+	t.Assert(ShapesEqual(b1, [3, 5, 4]))
+
+	let b2 = t.AssertOk(BroadcastShapes([5], [2, 3, 5]))
+	t.Assert(ShapesEqual(b2, [2, 3, 5]))
+
+	let b3 = t.AssertOk(BroadcastShapes([], [2, 3]))
+	t.Assert(ShapesEqual(b3, [2, 3]))
+
+	// Incompatible broadcast
+	let bErr = t.AssertErr(BroadcastShapes([3, 4], [3, 5]))
+	t.Assert(bErr.kind == .BroadcastError)
+
+	// BroadcastTo zero-copy view with stride 0
+	let row = t.AssertOk(Tensor.FromI64([10, 20, 30], [1, 3]))
+	let broad = t.AssertOk(row.BroadcastTo([4, 3]))
+	t.Assert(!broad.IsContiguous())
+	t.Equal(broad.Strides()[0], 0)
+	t.Equal(broad.Strides()[1], 1)
+	t.Equal(t.AssertOk(broad.GetI64([0, 2])), 30)
+	t.Equal(t.AssertOk(broad.GetI64([3, 2])), 30)
+	t.Equal(t.AssertOk(broad.GetI64([2, 0])), 10)
+
+	// Shape overflow & negative dimension rejection
+	let negErr = t.AssertErr(Zeros([2, -3], .F64))
+	t.Assert(negErr.kind == .InvalidShape)
+	let ovfErr = t.AssertErr(ValidateShape([1000000000, 1000000000, 10]))
+	t.Assert(ovfErr.kind == .Overflow)
+
+	// Cast across dtypes
+	let f = t.AssertOk(Tensor.FromF64([1.9, 2.1, 3.7], [3]))
+	let asI = f.Cast(.I64)
+	t.Equal(t.AssertOk(asI.GetI64([0])), 1)
+	t.Equal(t.AssertOk(asI.GetI64([2])), 3)
+	let asF32 = f.Cast(.F32)
+	t.Assert(asF32.DType() == .F32)
+}
