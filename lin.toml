@@ -1,6 +1,6 @@
 [package]
 name = "tensor"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin SIMD-accelerated strided N-dimensional tensor library with cache-blocked GEMM, NN kernels, and Safetensors/NPY codecs."

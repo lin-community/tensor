@@ -65,7 +65,7 @@ fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
 		if n == 0 {
 			return
 		}
-		var dst = buf
+		let dst = buf
 		match c.RawStorage() {
 			.F32(xs) => {
 				let byteLen = n * 4

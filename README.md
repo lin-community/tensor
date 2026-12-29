@@ -51,7 +51,7 @@ Add `tensor` to your `lin.toml`:
 
 ```toml
 [dependencies]
-tensor = "0.2.0"
+tensor = "0.2.1"
 ```
 
 ## Quick Start

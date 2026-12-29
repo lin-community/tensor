@@ -2,7 +2,6 @@
 @file:NoGC
 @file:Unsafe
 
-import core.math
 import core.simd
 
 // --- Contiguous Binary Kernels (F32 / F64) ---

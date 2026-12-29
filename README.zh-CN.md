@@ -51,7 +51,7 @@
 
 ```toml
 [dependencies]
-tensor = "0.2.0"
+tensor = "0.2.1"
 ```
 
 ## 快速示例

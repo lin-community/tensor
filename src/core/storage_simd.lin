@@ -79,7 +79,7 @@ unsafe fun FillI64Ptr(dst: *I64, n: I64, val: I64) {
 
 /// Allocates a `List[F32]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
 pub unsafe fun AllocF32Uninit(n: I64) -> List[F32] {
-	var xs = List[F32].WithCapacity(n)
+	let xs = List[F32].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -90,7 +90,7 @@ pub unsafe fun AllocF32Uninit(n: I64) -> List[F32] {
 
 /// Allocates a `List[F64]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
 pub unsafe fun AllocF64Uninit(n: I64) -> List[F64] {
-	var xs = List[F64].WithCapacity(n)
+	let xs = List[F64].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -101,7 +101,7 @@ pub unsafe fun AllocF64Uninit(n: I64) -> List[F64] {
 
 /// Allocates a `List[I64]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
 pub unsafe fun AllocI64Uninit(n: I64) -> List[I64] {
-	var xs = List[I64].WithCapacity(n)
+	let xs = List[I64].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -112,7 +112,7 @@ pub unsafe fun AllocI64Uninit(n: I64) -> List[I64] {
 
 /// Allocates a `List[U8]` of length `n` with uninitialized byte elements (caller must overwrite all `n` elements).
 pub unsafe fun AllocU8Uninit(n: I64) -> List[U8] {
-	var xs = List[U8].WithCapacity(n)
+	let xs = List[U8].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -123,7 +123,7 @@ pub unsafe fun AllocU8Uninit(n: I64) -> List[U8] {
 
 /// Allocates a zero-filled `List[F32]` of length `n` using fast bulk `core.mem.Zero`.
 pub fun AllocF32Zeros(n: I64) -> List[F32] {
-	var xs = List[F32].WithCapacity(n)
+	let xs = List[F32].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -139,7 +139,7 @@ pub fun AllocF32Zeros(n: I64) -> List[F32] {
 
 /// Allocates a zero-filled `List[F64]` of length `n` using fast bulk `core.mem.Zero`.
 pub fun AllocF64Zeros(n: I64) -> List[F64] {
-	var xs = List[F64].WithCapacity(n)
+	let xs = List[F64].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -155,7 +155,7 @@ pub fun AllocF64Zeros(n: I64) -> List[F64] {
 
 /// Allocates a zero-filled `List[I64]` of length `n` using fast bulk `core.mem.Zero`.
 pub fun AllocI64Zeros(n: I64) -> List[I64] {
-	var xs = List[I64].WithCapacity(n)
+	let xs = List[I64].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -171,7 +171,7 @@ pub fun AllocI64Zeros(n: I64) -> List[I64] {
 
 /// Allocates a zero-filled `List[U8]` of length `n` using fast bulk `core.mem.Zero`.
 pub fun AllocU8Zeros(n: I64) -> List[U8] {
-	var xs = List[U8].WithCapacity(n)
+	let xs = List[U8].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -190,7 +190,7 @@ pub fun AllocF32Filled(n: I64, val: F32) -> List[F32] {
 	if val == 0.0f32 {
 		return AllocF32Zeros(n)
 	}
-	var xs = List[F32].WithCapacity(n)
+	let xs = List[F32].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -209,7 +209,7 @@ pub fun AllocF64Filled(n: I64, val: F64) -> List[F64] {
 	if val == 0.0 {
 		return AllocF64Zeros(n)
 	}
-	var xs = List[F64].WithCapacity(n)
+	let xs = List[F64].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -228,7 +228,7 @@ pub fun AllocI64Filled(n: I64, val: I64) -> List[I64] {
 	if val == 0 {
 		return AllocI64Zeros(n)
 	}
-	var xs = List[I64].WithCapacity(n)
+	let xs = List[I64].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)
@@ -244,7 +244,7 @@ pub fun AllocI64Filled(n: I64, val: I64) -> List[I64] {
 
 /// Allocates a `List[U8]` of length `n` filled with `val` using `core.mem.Set`.
 pub fun AllocU8Filled(n: I64, val: U8) -> List[U8] {
-	var xs = List[U8].WithCapacity(n)
+	let xs = List[U8].WithCapacity(n)
 	if n > 0 {
 		unsafe {
 			xs.SetLen(n)

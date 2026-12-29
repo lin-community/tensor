@@ -223,7 +223,7 @@ unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: 
 		return
 	}
 
-	var tmp = Array[F64, 16].Zero()
+	let tmp = Array[F64, 16].Zero()
 	unsafe {
 		let tp = tmp.AsPtr()
 		c00.Store(tp)
