@@ -1,57 +1,24 @@
-//! Cache-blocked tiled GEMM (`MatMul`), batched N-D matrix multiplication with broadcasting,
-//! `Dot`, `Outer`, and `Transpose2D` (`tensor.linalg`).
+//! Cache-blocked SIMD GEMM (`MatMul`, `MatMulInto`), batched N-D matrix multiplication with
+//! broadcasting, `Dot`, `Outer`, and `Transpose2D` (`tensor.linalg`).
 
 import core.math
+import core.mem
 import tensor.core
 
-/// L1/L2 cache blocking tile dimensions for packed GEMM.
-const TILE_M: I64 = 64
-const TILE_N: I64 = 64
-const TILE_K: I64 = 64
-
-fun AllocF64Zeros(n: I64) -> List[F64] {
-	let xs = List[F64].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		xs.Push(0.0)
-		i += 1
-	}
-	xs
+fun PadUp(v: I64, align: I64) -> I64 {
+	(v + align - 1) / align * align
 }
 
-fun AllocF32Zeros(n: I64) -> List[F32] {
-	let xs = List[F32].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		xs.Push(0.0f32)
-		i += 1
-	}
-	xs
-}
-
-fun AllocI64Zeros(n: I64) -> List[I64] {
-	let xs = List[I64].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		xs.Push(0)
-		i += 1
-	}
-	xs
-}
-
-/// Cache-blocked 3-level tiled GEMM with 4x4 register micro-kernel for `F64`.
-/// Accumulates `C[m x n] += A[m x k] * B[k x n]` directly from arbitrary strided inputs `A`, `B`
-/// into contiguous output slice `C[cOff .. cOff + m*n]`.
-fun GemmTiledF64(
-	a: List[F64],
+fun RunGemmF64(
+	sa: List[F64],
 	aOff: I64,
 	aRowS: I64,
 	aColS: I64,
-	b: List[F64],
+	sb: List[F64],
 	bOff: I64,
 	bRowS: I64,
 	bColS: I64,
-	c: List[F64],
+	dst: List[F64],
 	cOff: I64,
 	m: I64,
 	k: I64,
@@ -62,208 +29,36 @@ fun GemmTiledF64(
 	if m == 0 || n == 0 || k == 0 {
 		return
 	}
-	var jc: I64 = 0
-	for jc < n {
-		let nc = math.MinI64(TILE_N, n - jc)
-		var pc: I64 = 0
-		for pc < k {
-			let kc = math.MinI64(TILE_K, k - pc)
-			// Pack B[pc..pc+kc, jc..jc+nc] into contiguous row-major packB[kc x nc]
-			var pb: I64 = 0
-			for pb < kc {
-				let bRowBase = bOff + (pc + pb) * bRowS + jc * bColS
-				let dstRow = pb * nc
-				if bColS == 1 {
-					var jb: I64 = 0
-					for jb < nc {
-						packB[dstRow + jb] = b[bRowBase + jb]
-						jb += 1
-					}
-				} else {
-					var jb: I64 = 0
-					for jb < nc {
-						packB[dstRow + jb] = b[bRowBase + jb * bColS]
-						jb += 1
-					}
-				}
-				pb += 1
-			}
-
-			var ic: I64 = 0
-			for ic < m {
-				let mc = math.MinI64(TILE_M, m - ic)
-				// Pack A[ic..ic+mc, pc..pc+kc] into contiguous row-major packA[mc x kc]
-				var ia: I64 = 0
-				for ia < mc {
-					let aRowBase = aOff + (ic + ia) * aRowS + pc * aColS
-					let dstRow = ia * kc
-					if aColS == 1 {
-						var pa: I64 = 0
-						for pa < kc {
-							packA[dstRow + pa] = a[aRowBase + pa]
-							pa += 1
-						}
-					} else {
-						var pa: I64 = 0
-						for pa < kc {
-							packA[dstRow + pa] = a[aRowBase + pa * aColS]
-							pa += 1
-						}
-					}
-					ia += 1
-				}
-
-				// 4x4 register-blocked micro-kernel over [mc x nc]
-				var i: I64 = 0
-				for i + 4 <= mc {
-					let aR0 = i * kc
-					let aR1 = (i + 1) * kc
-					let aR2 = (i + 2) * kc
-					let aR3 = (i + 3) * kc
-					let cR0 = cOff + (ic + i) * n + jc
-					let cR1 = cR0 + n
-					let cR2 = cR1 + n
-					let cR3 = cR2 + n
-
-					var j: I64 = 0
-					for j + 4 <= nc {
-						var c00 = c[cR0 + j]
-						var c01 = c[cR0 + j + 1]
-						var c02 = c[cR0 + j + 2]
-						var c03 = c[cR0 + j + 3]
-
-						var c10 = c[cR1 + j]
-						var c11 = c[cR1 + j + 1]
-						var c12 = c[cR1 + j + 2]
-						var c13 = c[cR1 + j + 3]
-
-						var c20 = c[cR2 + j]
-						var c21 = c[cR2 + j + 1]
-						var c22 = c[cR2 + j + 2]
-						var c23 = c[cR2 + j + 3]
-
-						var c30 = c[cR3 + j]
-						var c31 = c[cR3 + j + 1]
-						var c32 = c[cR3 + j + 2]
-						var c33 = c[cR3 + j + 3]
-
-						var p: I64 = 0
-						for p < kc {
-							let bBase = p * nc + j
-							let b0 = packB[bBase]
-							let b1 = packB[bBase + 1]
-							let b2 = packB[bBase + 2]
-							let b3 = packB[bBase + 3]
-
-							let a0 = packA[aR0 + p]
-							c00 += a0 * b0
-							c01 += a0 * b1
-							c02 += a0 * b2
-							c03 += a0 * b3
-
-							let a1 = packA[aR1 + p]
-							c10 += a1 * b0
-							c11 += a1 * b1
-							c12 += a1 * b2
-							c13 += a1 * b3
-
-							let a2 = packA[aR2 + p]
-							c20 += a2 * b0
-							c21 += a2 * b1
-							c22 += a2 * b2
-							c23 += a2 * b3
-
-							let a3 = packA[aR3 + p]
-							c30 += a3 * b0
-							c31 += a3 * b1
-							c32 += a3 * b2
-							c33 += a3 * b3
-							p += 1
-						}
-
-						c[cR0 + j] = c00
-						c[cR0 + j + 1] = c01
-						c[cR0 + j + 2] = c02
-						c[cR0 + j + 3] = c03
-
-						c[cR1 + j] = c10
-						c[cR1 + j + 1] = c11
-						c[cR1 + j + 2] = c12
-						c[cR1 + j + 3] = c13
-
-						c[cR2 + j] = c20
-						c[cR2 + j + 1] = c21
-						c[cR2 + j + 2] = c22
-						c[cR2 + j + 3] = c23
-
-						c[cR3 + j] = c30
-						c[cR3 + j + 1] = c31
-						c[cR3 + j + 2] = c32
-						c[cR3 + j + 3] = c33
-						j += 4
-					}
-
-					// Remaining columns for this 4-row strip
-					for j < nc {
-						var s0 = c[cR0 + j]
-						var s1 = c[cR1 + j]
-						var s2 = c[cR2 + j]
-						var s3 = c[cR3 + j]
-						var p: I64 = 0
-						for p < kc {
-							let bv = packB[p * nc + j]
-							s0 += packA[aR0 + p] * bv
-							s1 += packA[aR1 + p] * bv
-							s2 += packA[aR2 + p] * bv
-							s3 += packA[aR3 + p] * bv
-							p += 1
-						}
-						c[cR0 + j] = s0
-						c[cR1 + j] = s1
-						c[cR2 + j] = s2
-						c[cR3 + j] = s3
-						j += 1
-					}
-					i += 4
-				}
-
-				// Remaining rows (< 4) in this mc tile
-				for i < mc {
-					let aR = i * kc
-					let cR = cOff + (ic + i) * n + jc
-					var p: I64 = 0
-					for p < kc {
-						let av = packA[aR + p]
-						let bBase = p * nc
-						var j: I64 = 0
-						for j < nc {
-							c[cR + j] += av * packB[bBase + j]
-							j += 1
-						}
-						p += 1
-					}
-					i += 1
-				}
-
-				ic += mc
-			}
-			pc += kc
+	fixed (sa, sb, dst, packA, packB) {
+		unsafe {
+			GemmKernelF64Ptr(
+				sa.AsPtr() + aOff,
+				aRowS,
+				aColS,
+				sb.AsPtr() + bOff,
+				bRowS,
+				bColS,
+				dst.AsPtr() + cOff,
+				m,
+				k,
+				n,
+				packA.AsPtr(),
+				packB.AsPtr(),
+			)
 		}
-		jc += nc
 	}
 }
 
-/// Cache-blocked 3-level tiled GEMM with 4x4 register micro-kernel for `F32`.
-fun GemmTiledF32(
-	a: List[F32],
+fun RunGemmF32(
+	sa: List[F32],
 	aOff: I64,
 	aRowS: I64,
 	aColS: I64,
-	b: List[F32],
+	sb: List[F32],
 	bOff: I64,
 	bRowS: I64,
 	bColS: I64,
-	c: List[F32],
+	dst: List[F32],
 	cOff: I64,
 	m: I64,
 	k: I64,
@@ -274,203 +69,36 @@ fun GemmTiledF32(
 	if m == 0 || n == 0 || k == 0 {
 		return
 	}
-	var jc: I64 = 0
-	for jc < n {
-		let nc = math.MinI64(TILE_N, n - jc)
-		var pc: I64 = 0
-		for pc < k {
-			let kc = math.MinI64(TILE_K, k - pc)
-			var pb: I64 = 0
-			for pb < kc {
-				let bRowBase = bOff + (pc + pb) * bRowS + jc * bColS
-				let dstRow = pb * nc
-				if bColS == 1 {
-					var jb: I64 = 0
-					for jb < nc {
-						packB[dstRow + jb] = b[bRowBase + jb]
-						jb += 1
-					}
-				} else {
-					var jb: I64 = 0
-					for jb < nc {
-						packB[dstRow + jb] = b[bRowBase + jb * bColS]
-						jb += 1
-					}
-				}
-				pb += 1
-			}
-
-			var ic: I64 = 0
-			for ic < m {
-				let mc = math.MinI64(TILE_M, m - ic)
-				var ia: I64 = 0
-				for ia < mc {
-					let aRowBase = aOff + (ic + ia) * aRowS + pc * aColS
-					let dstRow = ia * kc
-					if aColS == 1 {
-						var pa: I64 = 0
-						for pa < kc {
-							packA[dstRow + pa] = a[aRowBase + pa]
-							pa += 1
-						}
-					} else {
-						var pa: I64 = 0
-						for pa < kc {
-							packA[dstRow + pa] = a[aRowBase + pa * aColS]
-							pa += 1
-						}
-					}
-					ia += 1
-				}
-
-				var i: I64 = 0
-				for i + 4 <= mc {
-					let aR0 = i * kc
-					let aR1 = (i + 1) * kc
-					let aR2 = (i + 2) * kc
-					let aR3 = (i + 3) * kc
-					let cR0 = cOff + (ic + i) * n + jc
-					let cR1 = cR0 + n
-					let cR2 = cR1 + n
-					let cR3 = cR2 + n
-
-					var j: I64 = 0
-					for j + 4 <= nc {
-						var c00 = c[cR0 + j]
-						var c01 = c[cR0 + j + 1]
-						var c02 = c[cR0 + j + 2]
-						var c03 = c[cR0 + j + 3]
-
-						var c10 = c[cR1 + j]
-						var c11 = c[cR1 + j + 1]
-						var c12 = c[cR1 + j + 2]
-						var c13 = c[cR1 + j + 3]
-
-						var c20 = c[cR2 + j]
-						var c21 = c[cR2 + j + 1]
-						var c22 = c[cR2 + j + 2]
-						var c23 = c[cR2 + j + 3]
-
-						var c30 = c[cR3 + j]
-						var c31 = c[cR3 + j + 1]
-						var c32 = c[cR3 + j + 2]
-						var c33 = c[cR3 + j + 3]
-
-						var p: I64 = 0
-						for p < kc {
-							let bBase = p * nc + j
-							let b0 = packB[bBase]
-							let b1 = packB[bBase + 1]
-							let b2 = packB[bBase + 2]
-							let b3 = packB[bBase + 3]
-
-							let a0 = packA[aR0 + p]
-							c00 += a0 * b0
-							c01 += a0 * b1
-							c02 += a0 * b2
-							c03 += a0 * b3
-
-							let a1 = packA[aR1 + p]
-							c10 += a1 * b0
-							c11 += a1 * b1
-							c12 += a1 * b2
-							c13 += a1 * b3
-
-							let a2 = packA[aR2 + p]
-							c20 += a2 * b0
-							c21 += a2 * b1
-							c22 += a2 * b2
-							c23 += a2 * b3
-
-							let a3 = packA[aR3 + p]
-							c30 += a3 * b0
-							c31 += a3 * b1
-							c32 += a3 * b2
-							c33 += a3 * b3
-							p += 1
-						}
-
-						c[cR0 + j] = c00
-						c[cR0 + j + 1] = c01
-						c[cR0 + j + 2] = c02
-						c[cR0 + j + 3] = c03
-
-						c[cR1 + j] = c10
-						c[cR1 + j + 1] = c11
-						c[cR1 + j + 2] = c12
-						c[cR1 + j + 3] = c13
-
-						c[cR2 + j] = c20
-						c[cR2 + j + 1] = c21
-						c[cR2 + j + 2] = c22
-						c[cR2 + j + 3] = c23
-
-						c[cR3 + j] = c30
-						c[cR3 + j + 1] = c31
-						c[cR3 + j + 2] = c32
-						c[cR3 + j + 3] = c33
-						j += 4
-					}
-
-					for j < nc {
-						var s0 = c[cR0 + j]
-						var s1 = c[cR1 + j]
-						var s2 = c[cR2 + j]
-						var s3 = c[cR3 + j]
-						var p: I64 = 0
-						for p < kc {
-							let bv = packB[p * nc + j]
-							s0 += packA[aR0 + p] * bv
-							s1 += packA[aR1 + p] * bv
-							s2 += packA[aR2 + p] * bv
-							s3 += packA[aR3 + p] * bv
-							p += 1
-						}
-						c[cR0 + j] = s0
-						c[cR1 + j] = s1
-						c[cR2 + j] = s2
-						c[cR3 + j] = s3
-						j += 1
-					}
-					i += 4
-				}
-
-				for i < mc {
-					let aR = i * kc
-					let cR = cOff + (ic + i) * n + jc
-					var p: I64 = 0
-					for p < kc {
-						let av = packA[aR + p]
-						let bBase = p * nc
-						var j: I64 = 0
-						for j < nc {
-							c[cR + j] += av * packB[bBase + j]
-							j += 1
-						}
-						p += 1
-					}
-					i += 1
-				}
-
-				ic += mc
-			}
-			pc += kc
+	fixed (sa, sb, dst, packA, packB) {
+		unsafe {
+			GemmKernelF32Ptr(
+				sa.AsPtr() + aOff,
+				aRowS,
+				aColS,
+				sb.AsPtr() + bOff,
+				bRowS,
+				bColS,
+				dst.AsPtr() + cOff,
+				m,
+				k,
+				n,
+				packA.AsPtr(),
+				packB.AsPtr(),
+			)
 		}
-		jc += nc
 	}
 }
 
-/// Cache-blocked tiled GEMM for `I64`.
-fun GemmTiledI64(
-	a: List[I64],
+fun RunGemmI64(
+	sa: List[I64],
 	aOff: I64,
 	aRowS: I64,
 	aColS: I64,
-	b: List[I64],
+	sb: List[I64],
 	bOff: I64,
 	bRowS: I64,
 	bColS: I64,
-	c: List[I64],
+	dst: List[I64],
 	cOff: I64,
 	m: I64,
 	k: I64,
@@ -481,59 +109,23 @@ fun GemmTiledI64(
 	if m == 0 || n == 0 || k == 0 {
 		return
 	}
-	var jc: I64 = 0
-	for jc < n {
-		let nc = math.MinI64(TILE_N, n - jc)
-		var pc: I64 = 0
-		for pc < k {
-			let kc = math.MinI64(TILE_K, k - pc)
-			var pb: I64 = 0
-			for pb < kc {
-				let bRowBase = bOff + (pc + pb) * bRowS + jc * bColS
-				let dstRow = pb * nc
-				var jb: I64 = 0
-				for jb < nc {
-					packB[dstRow + jb] = b[bRowBase + jb * bColS]
-					jb += 1
-				}
-				pb += 1
-			}
-			var ic: I64 = 0
-			for ic < m {
-				let mc = math.MinI64(TILE_M, m - ic)
-				var ia: I64 = 0
-				for ia < mc {
-					let aRowBase = aOff + (ic + ia) * aRowS + pc * aColS
-					let dstRow = ia * kc
-					var pa: I64 = 0
-					for pa < kc {
-						packA[dstRow + pa] = a[aRowBase + pa * aColS]
-						pa += 1
-					}
-					ia += 1
-				}
-				var i: I64 = 0
-				for i < mc {
-					let aR = i * kc
-					let cR = cOff + (ic + i) * n + jc
-					var p: I64 = 0
-					for p < kc {
-						let av = packA[aR + p]
-						let bBase = p * nc
-						var j: I64 = 0
-						for j < nc {
-							c[cR + j] += av * packB[bBase + j]
-							j += 1
-						}
-						p += 1
-					}
-					i += 1
-				}
-				ic += mc
-			}
-			pc += kc
+	fixed (sa, sb, dst, packA, packB) {
+		unsafe {
+			GemmKernelI64Ptr(
+				sa.AsPtr() + aOff,
+				aRowS,
+				aColS,
+				sb.AsPtr() + bOff,
+				bRowS,
+				bColS,
+				dst.AsPtr() + cOff,
+				m,
+				k,
+				n,
+				packA.AsPtr(),
+				packB.AsPtr(),
+			)
 		}
-		jc += nc
 	}
 }
 
@@ -557,6 +149,18 @@ pub fun Dot(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
 	match a.RawStorage() {
 		.F32(sa) => match b.RawStorage() {
 			.F32(sb) => {
+				if n == 0 {
+					return .Ok(core.Tensor.ScalarF32(0.0f32))
+				}
+				if strA == 1 && strB == 1 {
+					var acc: F64 = 0.0
+					fixed (sa, sb) {
+						unsafe {
+							acc = DotContigF32Ptr(sa.AsPtr() + offA, sb.AsPtr() + offB, n)
+						}
+					}
+					return .Ok(core.Tensor.ScalarF32(acc as F32))
+				}
 				var acc: F64 = 0.0
 				var i: I64 = 0
 				for i < n {
@@ -569,6 +173,18 @@ pub fun Dot(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
 		}
 		.F64(sa) => match b.RawStorage() {
 			.F64(sb) => {
+				if n == 0 {
+					return .Ok(core.Tensor.ScalarF64(0.0))
+				}
+				if strA == 1 && strB == 1 {
+					var acc: F64 = 0.0
+					fixed (sa, sb) {
+						unsafe {
+							acc = DotContigF64Ptr(sa.AsPtr() + offA, sb.AsPtr() + offB, n)
+						}
+					}
+					return .Ok(core.Tensor.ScalarF64(acc))
+				}
 				var acc: F64 = 0.0
 				var i: I64 = 0
 				for i < n {
@@ -691,9 +307,29 @@ pub fun Transpose2D(a: core.Tensor) -> core.Tensor ! core.TensorError {
 	a.Transpose2D()
 }
 
-/// General N-D matrix multiplication with NumPy/PyTorch broadcasting semantics and cache-blocked tiled GEMM.
-/// Supports 1D@1D (dot), 1D@2D, 2D@1D, 2D@2D, and batched ND@MD with batch-dimension broadcasting.
-pub fun MatMul(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+struct MatMulPlan {
+	dtype: core.DType
+	lhs: core.Tensor
+	rhs: core.Tensor
+	squeezeLeft: Bool
+	squeezeRight: Bool
+	m: I64
+	k: I64
+	n: I64
+	aRowS: I64
+	aColS: I64
+	bRowS: I64
+	bColS: I64
+	batchOut: core.Shape
+	bStrA: core.Strides
+	bStrB: core.Strides
+	batchCount: I64
+	outShape: core.Shape
+	finalShape: core.Shape
+	outNumel: I64
+}
+
+fun PrepareMatMul(a: core.Tensor, b: core.Tensor) -> MatMulPlan ! core.TensorError {
 	let dtype = a.DType()
 	if dtype != b.DType() {
 		return .Err(core.TensorError.New(.InvalidDType, "MatMul dtype mismatch: " + dtype.Name() + " vs " + b.DType().Name()))
@@ -706,10 +342,6 @@ pub fun MatMul(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError
 	if rA == 0 || rB == 0 {
 		return .Err(core.TensorError.New(.InvalidShape, "MatMul does not accept 0-D scalar tensors"))
 	}
-	if rA == 1 && rB == 1 {
-		return Dot(a, b)
-	}
-
 	var lhs = a
 	var rhs = b
 	var squeezeLeft = false
@@ -741,12 +373,6 @@ pub fun MatMul(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError
 		))
 	}
 
-	let aRowS = stA[rankA - 2]
-	let aColS = stA[rankA - 1]
-	let bRowS = stB[rankB - 2]
-	let bColS = stB[rankB - 1]
-
-	// Extract and broadcast batch dimensions
 	let batchShapeA = List[I64].WithCapacity(rankA - 2)
 	let batchStridesA = List[I64].WithCapacity(rankA - 2)
 	var i: I64 = 0
@@ -773,205 +399,348 @@ pub fun MatMul(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError
 	outShape.Push(m)
 	outShape.Push(n)
 	let outNumel = try core.NumEl(outShape)
-	let outStrides = try core.DefaultStrides(outShape)
-	let matStride = m * n
 
-	let outStorage = match dtype {
+	let finalShape = core.CloneI64List(batchOut)
+	if !squeezeLeft {
+		finalShape.Push(m)
+	}
+	if !squeezeRight {
+		finalShape.Push(n)
+	}
+
+	.Ok(MatMulPlan{
+		dtype: dtype
+		lhs: lhs
+		rhs: rhs
+		squeezeLeft: squeezeLeft
+		squeezeRight: squeezeRight
+		m: m
+		k: kA
+		n: n
+		aRowS: stA[rankA - 2]
+		aColS: stA[rankA - 1]
+		bRowS: stB[rankB - 2]
+		bColS: stB[rankB - 1]
+		batchOut: batchOut
+		bStrA: bStrA
+		bStrB: bStrB
+		batchCount: batchCount
+		outShape: outShape
+		finalShape: finalShape
+		outNumel: outNumel
+	})
+}
+
+fun ExecuteMatMulIntoStorage(plan: MatMulPlan, outStorage: core.Storage, outBaseOff: I64) -> Unit ! core.TensorError {
+	if plan.batchCount == 0 || plan.m == 0 || plan.n == 0 || plan.k == 0 {
+		return .Ok(.())
+	}
+	let matStride = plan.m * plan.n
+	let bRank = plan.batchOut.Len()
+	let coords = List[I64].WithCapacity(bRank)
+	var r: I64 = 0
+	for r < bRank {
+		coords.Push(0)
+		r += 1
+	}
+	var curA = plan.lhs.Offset()
+	var curB = plan.rhs.Offset()
+
+	match plan.dtype {
 		.F64 => {
-			let dst = AllocF64Zeros(outNumel)
-			if batchCount > 0 && m > 0 && n > 0 && kA > 0 {
-				let sa = match lhs.RawStorage() {
-					.F64(xs) => xs
-					_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
-				}
-				let sb = match rhs.RawStorage() {
-					.F64(xs) => xs
-					_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
-				}
-				let packA = AllocF64Zeros(math.MinI64(TILE_M, m) * math.MinI64(TILE_K, kA))
-				let packB = AllocF64Zeros(math.MinI64(TILE_K, kA) * math.MinI64(TILE_N, n))
-				let bRank = batchOut.Len()
-				let coords = List[I64].WithCapacity(bRank)
-				var r: I64 = 0
-				for r < bRank {
-					coords.Push(0)
-					r += 1
-				}
-				var curA = lhs.Offset()
-				var curB = rhs.Offset()
-				var bi: I64 = 0
-				for bi < batchCount {
-					GemmTiledF64(
-						sa,
-						curA,
-						aRowS,
-						aColS,
-						sb,
-						curB,
-						bRowS,
-						bColS,
-						dst,
-						bi * matStride,
-						m,
-						kA,
-						n,
-						packA,
-						packB,
-					)
-					bi += 1
-					if bi < batchCount {
-						var axis = bRank - 1
-						for axis >= 0 {
-							let next = coords[axis] + 1
-							if next < batchOut[axis] {
-								coords[axis] = next
-								curA += bStrA[axis]
-								curB += bStrB[axis]
-								break
-							}
-							curA -= coords[axis] * bStrA[axis]
-							curB -= coords[axis] * bStrB[axis]
-							coords[axis] = 0
-							axis -= 1
+			let sa = match plan.lhs.RawStorage() {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let dst = match outStorage {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal output storage mismatch"))
+			}
+			let mcMax = PadUp(math.MinI64(TILE_M_F64, plan.m), 4)
+			let ncMax = PadUp(math.MinI64(TILE_N_F64, plan.n), 4)
+			let kcMax = math.MinI64(TILE_K_F64, plan.k)
+			let packA = unsafe { core.AllocF64Uninit(mcMax * kcMax) }
+			let packB = unsafe { core.AllocF64Uninit(kcMax * ncMax) }
+			var bi: I64 = 0
+			for bi < plan.batchCount {
+				RunGemmF64(
+					sa,
+					curA,
+					plan.aRowS,
+					plan.aColS,
+					sb,
+					curB,
+					plan.bRowS,
+					plan.bColS,
+					dst,
+					outBaseOff + bi * matStride,
+					plan.m,
+					plan.k,
+					plan.n,
+					packA,
+					packB,
+				)
+				bi += 1
+				if bi < plan.batchCount {
+					var axis = bRank - 1
+					for axis >= 0 {
+						let next = coords[axis] + 1
+						if next < plan.batchOut[axis] {
+							coords[axis] = next
+							curA += plan.bStrA[axis]
+							curB += plan.bStrB[axis]
+							break
 						}
+						curA -= coords[axis] * plan.bStrA[axis]
+						curB -= coords[axis] * plan.bStrB[axis]
+						coords[axis] = 0
+						axis -= 1
 					}
 				}
 			}
-			core.Storage.F64(dst)
+			.Ok(.())
 		}
 		.F32 => {
-			let dst = AllocF32Zeros(outNumel)
-			if batchCount > 0 && m > 0 && n > 0 && kA > 0 {
-				let sa = match lhs.RawStorage() {
-					.F32(xs) => xs
-					_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
-				}
-				let sb = match rhs.RawStorage() {
-					.F32(xs) => xs
-					_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
-				}
-				let packA = AllocF32Zeros(math.MinI64(TILE_M, m) * math.MinI64(TILE_K, kA))
-				let packB = AllocF32Zeros(math.MinI64(TILE_K, kA) * math.MinI64(TILE_N, n))
-				let bRank = batchOut.Len()
-				let coords = List[I64].WithCapacity(bRank)
-				var r: I64 = 0
-				for r < bRank {
-					coords.Push(0)
-					r += 1
-				}
-				var curA = lhs.Offset()
-				var curB = rhs.Offset()
-				var bi: I64 = 0
-				for bi < batchCount {
-					GemmTiledF32(
-						sa,
-						curA,
-						aRowS,
-						aColS,
-						sb,
-						curB,
-						bRowS,
-						bColS,
-						dst,
-						bi * matStride,
-						m,
-						kA,
-						n,
-						packA,
-						packB,
-					)
-					bi += 1
-					if bi < batchCount {
-						var axis = bRank - 1
-						for axis >= 0 {
-							let next = coords[axis] + 1
-							if next < batchOut[axis] {
-								coords[axis] = next
-								curA += bStrA[axis]
-								curB += bStrB[axis]
-								break
-							}
-							curA -= coords[axis] * bStrA[axis]
-							curB -= coords[axis] * bStrB[axis]
-							coords[axis] = 0
-							axis -= 1
+			let sa = match plan.lhs.RawStorage() {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let dst = match outStorage {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal output storage mismatch"))
+			}
+			let mcMax = PadUp(math.MinI64(TILE_M_F32, plan.m), 4)
+			let ncMax = PadUp(math.MinI64(TILE_N_F32, plan.n), 8)
+			let kcMax = math.MinI64(TILE_K_F32, plan.k)
+			let packA = unsafe { core.AllocF32Uninit(mcMax * kcMax) }
+			let packB = unsafe { core.AllocF32Uninit(kcMax * ncMax) }
+			var bi: I64 = 0
+			for bi < plan.batchCount {
+				RunGemmF32(
+					sa,
+					curA,
+					plan.aRowS,
+					plan.aColS,
+					sb,
+					curB,
+					plan.bRowS,
+					plan.bColS,
+					dst,
+					outBaseOff + bi * matStride,
+					plan.m,
+					plan.k,
+					plan.n,
+					packA,
+					packB,
+				)
+				bi += 1
+				if bi < plan.batchCount {
+					var axis = bRank - 1
+					for axis >= 0 {
+						let next = coords[axis] + 1
+						if next < plan.batchOut[axis] {
+							coords[axis] = next
+							curA += plan.bStrA[axis]
+							curB += plan.bStrB[axis]
+							break
 						}
+						curA -= coords[axis] * plan.bStrA[axis]
+						curB -= coords[axis] * plan.bStrB[axis]
+						coords[axis] = 0
+						axis -= 1
 					}
 				}
 			}
-			core.Storage.F32(dst)
+			.Ok(.())
 		}
 		.I64 => {
-			let dst = AllocI64Zeros(outNumel)
-			if batchCount > 0 && m > 0 && n > 0 && kA > 0 {
-				let sa = match lhs.RawStorage() {
-					.I64(xs) => xs
-					_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
-				}
-				let sb = match rhs.RawStorage() {
-					.I64(xs) => xs
-					_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
-				}
-				let packA = AllocI64Zeros(math.MinI64(TILE_M, m) * math.MinI64(TILE_K, kA))
-				let packB = AllocI64Zeros(math.MinI64(TILE_K, kA) * math.MinI64(TILE_N, n))
-				let bRank = batchOut.Len()
-				let coords = List[I64].WithCapacity(bRank)
-				var r: I64 = 0
-				for r < bRank {
-					coords.Push(0)
-					r += 1
-				}
-				var curA = lhs.Offset()
-				var curB = rhs.Offset()
-				var bi: I64 = 0
-				for bi < batchCount {
-					GemmTiledI64(
-						sa,
-						curA,
-						aRowS,
-						aColS,
-						sb,
-						curB,
-						bRowS,
-						bColS,
-						dst,
-						bi * matStride,
-						m,
-						kA,
-						n,
-						packA,
-						packB,
-					)
-					bi += 1
-					if bi < batchCount {
-						var axis = bRank - 1
-						for axis >= 0 {
-							let next = coords[axis] + 1
-							if next < batchOut[axis] {
-								coords[axis] = next
-								curA += bStrA[axis]
-								curB += bStrB[axis]
-								break
-							}
-							curA -= coords[axis] * bStrA[axis]
-							curB -= coords[axis] * bStrB[axis]
-							coords[axis] = 0
-							axis -= 1
+			let sa = match plan.lhs.RawStorage() {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let dst = match outStorage {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal output storage mismatch"))
+			}
+			let packA = unsafe {
+				core.AllocI64Uninit(math.MinI64(TILE_I64, plan.m) * math.MinI64(TILE_I64, plan.k))
+			}
+			let packB = unsafe {
+				core.AllocI64Uninit(math.MinI64(TILE_I64, plan.k) * math.MinI64(TILE_I64, plan.n))
+			}
+			var bi: I64 = 0
+			for bi < plan.batchCount {
+				RunGemmI64(
+					sa,
+					curA,
+					plan.aRowS,
+					plan.aColS,
+					sb,
+					curB,
+					plan.bRowS,
+					plan.bColS,
+					dst,
+					outBaseOff + bi * matStride,
+					plan.m,
+					plan.k,
+					plan.n,
+					packA,
+					packB,
+				)
+				bi += 1
+				if bi < plan.batchCount {
+					var axis = bRank - 1
+					for axis >= 0 {
+						let next = coords[axis] + 1
+						if next < plan.batchOut[axis] {
+							coords[axis] = next
+							curA += plan.bStrA[axis]
+							curB += plan.bStrB[axis]
+							break
 						}
+						curA -= coords[axis] * plan.bStrA[axis]
+						curB -= coords[axis] * plan.bStrB[axis]
+						coords[axis] = 0
+						axis -= 1
 					}
 				}
 			}
-			core.Storage.I64(dst)
+			.Ok(.())
 		}
-		.U8 => return .Err(core.TensorError.New(.InvalidDType, "MatMul does not support U8 tensors"))
+		.U8 => .Err(core.TensorError.New(.InvalidDType, "MatMul does not support U8 tensors"))
 	}
+}
 
-	var result = try core.Tensor.FromParts(dtype, outShape, outStrides, 0, outStorage)
-	if squeezeLeft {
+/// General N-D matrix multiplication with NumPy/PyTorch broadcasting semantics and cache-blocked SIMD GEMM.
+/// Supports 1D@1D (dot), 1D@2D, 2D@1D, 2D@2D, and batched ND@MD with batch-dimension broadcasting.
+pub fun MatMul(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	if a.Rank() == 1 && b.Rank() == 1 {
+		return Dot(a, b)
+	}
+	let plan = try PrepareMatMul(a, b)
+	let outStrides = try core.DefaultStrides(plan.outShape)
+	let outStorage = core.Storage.Zeros(plan.dtype, plan.outNumel)
+	try ExecuteMatMulIntoStorage(plan, outStorage, 0)
+
+	var result = try core.Tensor.FromParts(plan.dtype, plan.outShape, outStrides, 0, outStorage)
+	if plan.squeezeLeft {
 		result = try result.Squeeze(result.Rank() - 2)
 	}
-	if squeezeRight {
+	if plan.squeezeRight {
 		result = try result.Squeeze(result.Rank() - 1)
 	}
 	.Ok(result)
+}
+
+/// Zero-allocation matrix multiplication writing `a @ b` directly into pre-allocated contiguous `out`.
+/// `out` must be C-contiguous, match the result dtype and shape, and must not alias `a` or `b`.
+pub fun MatMulInto(a: core.Tensor, b: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
+	if a.Rank() == 1 && b.Rank() == 1 {
+		if out.DType() != a.DType() {
+			return .Err(core.TensorError.New(.InvalidDType, "MatMulInto output dtype mismatch"))
+		}
+		if !out.IsScalar() {
+			return .Err(core.TensorError.New(.ShapeMismatch, "MatMulInto for 1D@1D requires 0-D scalar output tensor"))
+		}
+		let scalar = try Dot(a, b)
+		out.RawStorage().SetFromF64(out.Offset(), scalar.RawStorage().GetAsF64(0))
+		return .Ok(.())
+	}
+	let plan = try PrepareMatMul(a, b)
+	if out.DType() != plan.dtype {
+		return .Err(core.TensorError.New(.InvalidDType, "MatMulInto output dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "MatMulInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(out.Shape(), plan.finalShape) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "MatMulInto output shape mismatch"))
+	}
+	let outOff = out.Offset()
+	// Check backing-buffer aliasing & zero-fill output slice in place
+	match out.RawStorage() {
+		.F32(dst) => {
+			let sa = match plan.lhs.RawStorage() {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			var aliased = false
+			fixed (sa, sb, dst) {
+				unsafe {
+					let dp = dst.AsPtr() as USize
+					aliased = dp == sa.AsPtr() as USize || dp == sb.AsPtr() as USize
+					if !aliased && plan.outNumel > 0 {
+						mem.Zero((dst.AsPtr() + outOff) as *U8, plan.outNumel * 4)
+					}
+				}
+			}
+			if aliased {
+				return .Err(core.TensorError.New(.InvalidShape, "MatMulInto output tensor must not alias input tensors"))
+			}
+		}
+		.F64(dst) => {
+			let sa = match plan.lhs.RawStorage() {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			var aliased = false
+			fixed (sa, sb, dst) {
+				unsafe {
+					let dp = dst.AsPtr() as USize
+					aliased = dp == sa.AsPtr() as USize || dp == sb.AsPtr() as USize
+					if !aliased && plan.outNumel > 0 {
+						mem.Zero((dst.AsPtr() + outOff) as *U8, plan.outNumel * 8)
+					}
+				}
+			}
+			if aliased {
+				return .Err(core.TensorError.New(.InvalidShape, "MatMulInto output tensor must not alias input tensors"))
+			}
+		}
+		.I64(dst) => {
+			let sa = match plan.lhs.RawStorage() {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			var aliased = false
+			fixed (sa, sb, dst) {
+				unsafe {
+					let dp = dst.AsPtr() as USize
+					aliased = dp == sa.AsPtr() as USize || dp == sb.AsPtr() as USize
+					if !aliased && plan.outNumel > 0 {
+						mem.Zero((dst.AsPtr() + outOff) as *U8, plan.outNumel * 8)
+					}
+				}
+			}
+			if aliased {
+				return .Err(core.TensorError.New(.InvalidShape, "MatMulInto output tensor must not alias input tensors"))
+			}
+		}
+		.U8(_) => return .Err(core.TensorError.New(.InvalidDType, "MatMulInto does not support U8 tensors"))
+	}
+	ExecuteMatMulIntoStorage(plan, out.RawStorage(), outOff)
 }

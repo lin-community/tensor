@@ -37,87 +37,20 @@ def Storage {
 	/// Allocates a zero-initialized backing buffer of `n` elements for `dtype`.
 	pub fun Zeros(dtype: DType, n: I64) -> Storage {
 		match dtype {
-			.F32 => {
-				let xs = List[F32].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(0.0f32)
-					i += 1
-				}
-				Storage.F32(xs)
-			}
-			.F64 => {
-				let xs = List[F64].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(0.0)
-					i += 1
-				}
-				Storage.F64(xs)
-			}
-			.I64 => {
-				let xs = List[I64].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(0)
-					i += 1
-				}
-				Storage.I64(xs)
-			}
-			.U8 => {
-				let xs = List[U8].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(0u8)
-					i += 1
-				}
-				Storage.U8(xs)
-			}
+			.F32 => Storage.F32(AllocF32Zeros(n))
+			.F64 => Storage.F64(AllocF64Zeros(n))
+			.I64 => Storage.I64(AllocI64Zeros(n))
+			.U8 => Storage.U8(AllocU8Zeros(n))
 		}
 	}
 
 	/// Allocates a buffer of `n` elements filled with `val` cast to `dtype`.
 	pub fun FullF64(dtype: DType, n: I64, val: F64) -> Storage {
 		match dtype {
-			.F32 => {
-				let v = val as F32
-				let xs = List[F32].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(v)
-					i += 1
-				}
-				Storage.F32(xs)
-			}
-			.F64 => {
-				let xs = List[F64].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(val)
-					i += 1
-				}
-				Storage.F64(xs)
-			}
-			.I64 => {
-				let v = val as I64
-				let xs = List[I64].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(v)
-					i += 1
-				}
-				Storage.I64(xs)
-			}
-			.U8 => {
-				let v = val as U8
-				let xs = List[U8].WithCapacity(n)
-				var i: I64 = 0
-				for i < n {
-					xs.Push(v)
-					i += 1
-				}
-				Storage.U8(xs)
-			}
+			.F32 => Storage.F32(AllocF32Filled(n, val as F32))
+			.F64 => Storage.F64(AllocF64Filled(n, val))
+			.I64 => Storage.I64(AllocI64Filled(n, val as I64))
+			.U8 => Storage.U8(AllocU8Filled(n, val as U8))
 		}
 	}
 

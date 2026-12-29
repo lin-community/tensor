@@ -34,8 +34,102 @@ fun ValidateAffineParam(
 	}
 }
 
+fun RunLayerNormInto(
+	c: core.Tensor,
+	wOpt: ?core.Tensor,
+	bOpt: ?core.Tensor,
+	eps: F64,
+	outStorage: core.Storage,
+	outOff: I64,
+	rows: I64,
+	d: I64,
+) -> Unit ! core.TensorError {
+	if rows == 0 {
+		return .Ok(.())
+	}
+	match c.RawStorage() {
+		.F32(src) => match outStorage {
+			.F32(dst) => {
+				let dummy: List[F32] = [0.0f32]
+				let hasW = wOpt.IsSome()
+				let hasB = bOpt.IsSome()
+				let wList = match wOpt {
+					.Some(wt) => match wt.RawStorage() {
+						.F32(xs) => xs
+						_ => dummy
+					}
+					.None => dummy
+				}
+				let bList = match bOpt {
+					.Some(bt) => match bt.RawStorage() {
+						.F32(xs) => xs
+						_ => dummy
+					}
+					.None => dummy
+				}
+				fixed (src, dst, wList, bList) {
+					unsafe {
+						LayerNormF32Ptr(
+							src.AsPtr(),
+							dst.AsPtr() + outOff,
+							wList.AsPtr(),
+							hasW,
+							bList.AsPtr(),
+							hasB,
+							rows,
+							d,
+							eps,
+						)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(src) => match outStorage {
+			.F64(dst) => {
+				let dummy: List[F64] = [0.0]
+				let hasW = wOpt.IsSome()
+				let hasB = bOpt.IsSome()
+				let wList = match wOpt {
+					.Some(wt) => match wt.RawStorage() {
+						.F64(xs) => xs
+						_ => dummy
+					}
+					.None => dummy
+				}
+				let bList = match bOpt {
+					.Some(bt) => match bt.RawStorage() {
+						.F64(xs) => xs
+						_ => dummy
+					}
+					.None => dummy
+				}
+				fixed (src, dst, wList, bList) {
+					unsafe {
+						LayerNormF64Ptr(
+							src.AsPtr(),
+							dst.AsPtr() + outOff,
+							wList.AsPtr(),
+							hasW,
+							bList.AsPtr(),
+							hasB,
+							rows,
+							d,
+							eps,
+						)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		_ => .Err(core.TensorError.New(.InvalidDType, "LayerNorm requires floating-point tensor"))
+	}
+}
+
 /// Layer Normalization over the last dimension of `x` with optional affine `weight` and `bias`.
-/// Uses Welford's algorithm for numerical stability.
+/// Uses SIMD-accelerated shifted two-pass variance for both speed and numerical stability.
 pub fun LayerNorm(
 	x: core.Tensor,
 	weight: ?core.Tensor,
@@ -63,43 +157,108 @@ pub fun LayerNorm(
 	let n = c.NumEl()
 	let rows = n / d
 	let outStrides = try core.DefaultStrides(sh)
-	let src = c.RawStorage()
-	let dst = core.Storage.Zeros(dtype, n)
-
-	var r: I64 = 0
-	for r < rows {
-		let base = r * d
-		var mean: F64 = 0.0
-		var m2: F64 = 0.0
-		var j: I64 = 0
-		for j < d {
-			let v = src.GetAsF64(base + j)
-			let delta = v - mean
-			mean += delta / (j + 1) as F64
-			m2 += delta * (v - mean)
-			j += 1
-		}
-		let varVal = m2 / d as F64
-		let invStd = 1.0 / math.Sqrt(varVal + eps)
-
-		j = 0
-		for j < d {
-			var norm = (src.GetAsF64(base + j) - mean) * invStd
-			match wOpt {
-				.Some(wt) => norm *= wt.RawStorage().GetAsF64(j)
-				.None => {}
-			}
-			match bOpt {
-				.Some(bt) => norm += bt.RawStorage().GetAsF64(j)
-				.None => {}
-			}
-			dst.SetFromF64(base + j, norm)
-			j += 1
-		}
-		r += 1
+	let outStorage = match dtype {
+		.F32 => core.Storage.F32(unsafe { core.AllocF32Uninit(n) })
+		.F64 => core.Storage.F64(unsafe { core.AllocF64Uninit(n) })
+		_ => core.Storage.Zeros(dtype, n)
 	}
+	try RunLayerNormInto(c, wOpt, bOpt, eps, outStorage, 0, rows, d)
+	core.Tensor.FromParts(dtype, sh, outStrides, 0, outStorage)
+}
 
-	core.Tensor.FromParts(dtype, sh, outStrides, 0, dst)
+/// Zero-allocation Layer Normalization writing directly into pre-allocated contiguous `out`.
+pub fun LayerNormInto(
+	x: core.Tensor,
+	weight: ?core.Tensor,
+	bias: ?core.Tensor,
+	eps: F64,
+	out: core.Tensor,
+) -> Unit ! core.TensorError {
+	try RequireFloat(x, "LayerNormInto")
+	if !math.IsFinite(eps) || eps < 0.0 {
+		return .Err(core.TensorError.New(.NumericError, "LayerNormInto eps must be finite and >= 0"))
+	}
+	if x.DType() != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "LayerNormInto dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "LayerNormInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(x.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "LayerNormInto shape mismatch"))
+	}
+	let sh = x.Shape()
+	let rank = sh.Len()
+	if rank == 0 {
+		return .Err(core.TensorError.New(.InvalidShape, "LayerNormInto requires rank >= 1"))
+	}
+	let d = sh[rank - 1]
+	if d <= 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "LayerNormInto last dimension cannot be empty"))
+	}
+	let dtype = x.DType()
+	let wOpt = try ValidateAffineParam(weight, d, dtype, "LayerNormInto weight")
+	let bOpt = try ValidateAffineParam(bias, d, dtype, "LayerNormInto bias")
+	let c = x.Contiguous()
+	let rows = c.NumEl() / d
+	RunLayerNormInto(c, wOpt, bOpt, eps, out.RawStorage(), out.Offset(), rows, d)
+}
+
+fun RunRMSNormInto(
+	c: core.Tensor,
+	wOpt: ?core.Tensor,
+	eps: F64,
+	outStorage: core.Storage,
+	outOff: I64,
+	rows: I64,
+	d: I64,
+) -> Unit ! core.TensorError {
+	if rows == 0 {
+		return .Ok(.())
+	}
+	match c.RawStorage() {
+		.F32(src) => match outStorage {
+			.F32(dst) => {
+				let dummy: List[F32] = [0.0f32]
+				let hasW = wOpt.IsSome()
+				let wList = match wOpt {
+					.Some(wt) => match wt.RawStorage() {
+						.F32(xs) => xs
+						_ => dummy
+					}
+					.None => dummy
+				}
+				fixed (src, dst, wList) {
+					unsafe {
+						RMSNormF32Ptr(src.AsPtr(), dst.AsPtr() + outOff, wList.AsPtr(), hasW, rows, d, eps)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(src) => match outStorage {
+			.F64(dst) => {
+				let dummy: List[F64] = [0.0]
+				let hasW = wOpt.IsSome()
+				let wList = match wOpt {
+					.Some(wt) => match wt.RawStorage() {
+						.F64(xs) => xs
+						_ => dummy
+					}
+					.None => dummy
+				}
+				fixed (src, dst, wList) {
+					unsafe {
+						RMSNormF64Ptr(src.AsPtr(), dst.AsPtr() + outOff, wList.AsPtr(), hasW, rows, d, eps)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		_ => .Err(core.TensorError.New(.InvalidDType, "RMSNorm requires floating-point tensor"))
+	}
 }
 
 /// Root Mean Square Layer Normalization (`x / sqrt(mean(x^2) + eps) * weight`) over the last dimension.
@@ -124,35 +283,44 @@ pub fun RMSNorm(x: core.Tensor, weight: ?core.Tensor, eps: F64) -> core.Tensor !
 	let n = c.NumEl()
 	let rows = n / d
 	let outStrides = try core.DefaultStrides(sh)
-	let src = c.RawStorage()
-	let dst = core.Storage.Zeros(dtype, n)
-	let invD = 1.0 / d as F64
-
-	var r: I64 = 0
-	for r < rows {
-		let base = r * d
-		var sumSq: F64 = 0.0
-		var j: I64 = 0
-		for j < d {
-			let v = src.GetAsF64(base + j)
-			sumSq += v * v
-			j += 1
-		}
-		let invRms = 1.0 / math.Sqrt(sumSq * invD + eps)
-		j = 0
-		for j < d {
-			var outVal = src.GetAsF64(base + j) * invRms
-			match wOpt {
-				.Some(wt) => outVal *= wt.RawStorage().GetAsF64(j)
-				.None => {}
-			}
-			dst.SetFromF64(base + j, outVal)
-			j += 1
-		}
-		r += 1
+	let outStorage = match dtype {
+		.F32 => core.Storage.F32(unsafe { core.AllocF32Uninit(n) })
+		.F64 => core.Storage.F64(unsafe { core.AllocF64Uninit(n) })
+		_ => core.Storage.Zeros(dtype, n)
 	}
+	try RunRMSNormInto(c, wOpt, eps, outStorage, 0, rows, d)
+	core.Tensor.FromParts(dtype, sh, outStrides, 0, outStorage)
+}
 
-	core.Tensor.FromParts(dtype, sh, outStrides, 0, dst)
+/// Zero-allocation RMSNorm writing directly into pre-allocated contiguous `out`.
+pub fun RMSNormInto(x: core.Tensor, weight: ?core.Tensor, eps: F64, out: core.Tensor) -> Unit ! core.TensorError {
+	try RequireFloat(x, "RMSNormInto")
+	if !math.IsFinite(eps) || eps < 0.0 {
+		return .Err(core.TensorError.New(.NumericError, "RMSNormInto eps must be finite and >= 0"))
+	}
+	if x.DType() != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "RMSNormInto dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "RMSNormInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(x.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "RMSNormInto shape mismatch"))
+	}
+	let sh = x.Shape()
+	let rank = sh.Len()
+	if rank == 0 {
+		return .Err(core.TensorError.New(.InvalidShape, "RMSNormInto requires rank >= 1"))
+	}
+	let d = sh[rank - 1]
+	if d <= 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "RMSNormInto last dimension cannot be empty"))
+	}
+	let dtype = x.DType()
+	let wOpt = try ValidateAffineParam(weight, d, dtype, "RMSNormInto weight")
+	let c = x.Contiguous()
+	let rows = c.NumEl() / d
+	RunRMSNormInto(c, wOpt, eps, out.RawStorage(), out.Offset(), rows, d)
 }
 
 /// Numerically stable Cross-Entropy Loss combining `LogSoftmax` and Negative Log Likelihood.

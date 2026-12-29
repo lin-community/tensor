@@ -1,10 +1,10 @@
 [package]
 name = "tensor"
-version = "0.1.0"
+version = "0.2.0"
 lin = ">=0.22.0-rc.1"
 entry = "src"
-description = "Pure-Lin strided N-dimensional tensor library with cache-blocked GEMM, NN kernels, and Safetensors/NPY codecs."
-description_zh = "纯 Lin 步长 N 维张量库，提供缓存分块 GEMM、神经网络算子与 Safetensors/NPY 编解码器。"
+description = "Pure-Lin SIMD-accelerated strided N-dimensional tensor library with cache-blocked GEMM, NN kernels, and Safetensors/NPY codecs."
+description_zh = "纯 Lin SIMD 加速步长 N 维张量库，提供缓存分块 GEMM、神经网络算子与 Safetensors/NPY 编解码器。"
 license = "Apache-2.0"
 
 [dependencies]

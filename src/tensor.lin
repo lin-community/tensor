@@ -5,7 +5,7 @@
 //! `tensor.linalg`, `tensor.nn`, and `tensor.codec` via Lin `0.22` `pub import`.
 
 /// Package version aligned with `lin.toml`.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.2.0"
 
 /// Returns the package version string.
 pub fun Version() -> String {
@@ -49,12 +49,15 @@ pub import tensor.core {
 pub import tensor.ops {
 	Abs
 	Add
+	AddInto
 	AddScalar
+	AddScalarInto
 	ArgMax
 	ArgMaxAll
 	Clamp
 	Cos
 	Div
+	DivInto
 	DivScalar
 	Exp
 	Log
@@ -65,7 +68,9 @@ pub import tensor.ops {
 	Min
 	MinAll
 	Mul
+	MulInto
 	MulScalar
+	MulScalarInto
 	Neg
 	Pow
 	PowScalar
@@ -74,6 +79,7 @@ pub import tensor.ops {
 	Sqrt
 	Square
 	Sub
+	SubInto
 	SubScalar
 	Sum
 	SumAll
@@ -82,7 +88,7 @@ pub import tensor.ops {
 	VarAll
 }
 
-pub import tensor.linalg { Dot; MatMul; Outer; Transpose2D }
+pub import tensor.linalg { Dot; MatMul; MatMulInto; Outer; Transpose2D }
 
 pub import tensor.nn {
 	CrossEntropyLoss
@@ -92,15 +98,19 @@ pub import tensor.nn {
 	GELU
 	GELUTanh
 	LayerNorm
+	LayerNormInto
 	LeakyReLU
 	LogSoftmax
 	RMSNorm
+	RMSNormInto
 	ReLU
+	ReLUInto
 	ScaledDotProductAttention
 	SiLU
 	Sigmoid
 	SigmoidF64
 	Softmax
+	SoftmaxInto
 	Tanh
 }
 

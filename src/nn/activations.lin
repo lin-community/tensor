@@ -115,22 +115,24 @@ pub fun ReLU(x: core.Tensor) -> core.Tensor ! core.TensorError {
 	let st = try core.DefaultStrides(sh)
 	let outStorage = match c.RawStorage() {
 		.F32(src) => {
-			let dst = List[F32].WithCapacity(n)
-			var i: I64 = 0
-			for i < n {
-				let v = src[i]
-				dst.Push(if v > 0.0f32 { v } else { 0.0f32 })
-				i += 1
+			let dst = unsafe { core.AllocF32Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					unsafe {
+						ReLUF32Ptr(src.AsPtr(), dst.AsPtr(), n)
+					}
+				}
 			}
 			core.Storage.F32(dst)
 		}
 		.F64(src) => {
-			let dst = List[F64].WithCapacity(n)
-			var i: I64 = 0
-			for i < n {
-				let v = src[i]
-				dst.Push(if v > 0.0 { v } else { 0.0 })
-				i += 1
+			let dst = unsafe { core.AllocF64Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					unsafe {
+						ReLUF64Ptr(src.AsPtr(), dst.AsPtr(), n)
+					}
+				}
 			}
 			core.Storage.F64(dst)
 		}
@@ -147,6 +149,73 @@ pub fun ReLU(x: core.Tensor) -> core.Tensor ! core.TensorError {
 		.U8(src) => core.Storage.U8(src)
 	}
 	core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+}
+
+/// Zero-allocation ReLU writing `max(0, x)` directly into pre-allocated contiguous `out` (supports in-place aliasing).
+pub fun ReLUInto(x: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
+	let dtype = x.DType()
+	if dtype != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "ReLUInto dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "ReLUInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(x.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "ReLUInto shape mismatch"))
+	}
+	let n = out.NumEl()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let c = x.Contiguous()
+	let offO = out.Offset()
+	match c.RawStorage() {
+		.F32(src) => match out.RawStorage() {
+			.F32(dst) => {
+				fixed (src, dst) {
+					unsafe {
+						ReLUF32Ptr(src.AsPtr(), dst.AsPtr() + offO, n)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(src) => match out.RawStorage() {
+			.F64(dst) => {
+				fixed (src, dst) {
+					unsafe {
+						ReLUF64Ptr(src.AsPtr(), dst.AsPtr() + offO, n)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.I64(src) => match out.RawStorage() {
+			.I64(dst) => {
+				var i: I64 = 0
+				for i < n {
+					let v = src[i]
+					dst[offO + i] = if v > 0 { v } else { 0 }
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.U8(src) => match out.RawStorage() {
+			.U8(dst) => {
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = src[i]
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+	}
 }
 
 /// Leaky ReLU `x >= 0 ? x : negativeSlope * x`.
@@ -198,6 +267,33 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 	let n = c.NumEl()
 	let outStrides = try core.DefaultStrides(sh)
 	let axisStride = st[a]
+
+	// Fast inner-axis contiguous SIMD path (axisStride == 1, e.g. axis == -1)
+	if axisStride == 1 && n > 0 {
+		let rows = n / axisLen
+		let outStorage = match c.RawStorage() {
+			.F32(src) => {
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				fixed (src, dst) {
+					unsafe {
+						SoftmaxContigF32Ptr(src.AsPtr(), dst.AsPtr(), rows, axisLen, isLog)
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(src) => {
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				fixed (src, dst) {
+					unsafe {
+						SoftmaxContigF64Ptr(src.AsPtr(), dst.AsPtr(), rows, axisLen, isLog)
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(c.DType(), 0)
+		}
+		return core.Tensor.FromParts(c.DType(), sh, outStrides, 0, outStorage)
+	}
 
 	// Build outer shape/strides omitting axis `a`
 	let outerShape: List[I64] = []
@@ -279,6 +375,88 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 /// Numerically stable Softmax along `axis` (supports negative axes and arbitrary N-D shapes).
 pub fun Softmax(x: core.Tensor, axis: I64) -> core.Tensor ! core.TensorError {
 	EvalSoftmax(x, axis, false)
+}
+
+/// Zero-allocation numerically stable Softmax along `axis` writing directly into contiguous `out`.
+pub fun SoftmaxInto(x: core.Tensor, axis: I64, out: core.Tensor) -> Unit ! core.TensorError {
+	try RequireFloat(x, "SoftmaxInto")
+	if x.DType() != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "SoftmaxInto dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "SoftmaxInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(x.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "SoftmaxInto shape mismatch"))
+	}
+	let sh = x.Shape()
+	let rank = sh.Len()
+	let a = try core.NormalizeAxis(axis, rank)
+	let axisLen = sh[a]
+	if axisLen == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "SoftmaxInto cannot operate on empty axis"))
+	}
+	let c = x.Contiguous()
+	let n = c.NumEl()
+	if n == 0 {
+		return .Ok(.())
+	}
+	if c.Strides()[a] == 1 {
+		let rows = n / axisLen
+		let offO = out.Offset()
+		match c.RawStorage() {
+			.F32(src) => match out.RawStorage() {
+				.F32(dst) => {
+					fixed (src, dst) {
+						unsafe {
+							SoftmaxContigF32Ptr(src.AsPtr(), dst.AsPtr() + offO, rows, axisLen, false)
+						}
+					}
+					return .Ok(.())
+				}
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			.F64(src) => match out.RawStorage() {
+				.F64(dst) => {
+					fixed (src, dst) {
+						unsafe {
+							SoftmaxContigF64Ptr(src.AsPtr(), dst.AsPtr() + offO, rows, axisLen, false)
+						}
+					}
+					return .Ok(.())
+				}
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "SoftmaxInto requires floating-point tensor"))
+		}
+	}
+	let res = try EvalSoftmax(c, a, false)
+	let offO = out.Offset()
+	match res.RawStorage() {
+		.F32(src) => match out.RawStorage() {
+			.F32(dst) => {
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = src[i]
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(src) => match out.RawStorage() {
+			.F64(dst) => {
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = src[i]
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+	}
 }
 
 /// Numerically stable LogSoftmax along `axis` (`x - max - ln(sum(exp(x - max)))`).

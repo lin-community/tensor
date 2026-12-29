@@ -1,0 +1,304 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import core.mem
+import std.testing
+
+fun NaNF32() -> F32 {
+	unsafe mem.BitCast[F32, U32](0x7FC00000u32)
+}
+
+fun NaNF64() -> F64 {
+	unsafe mem.BitCast[F64, U64](0x7FF8000000000000u64)
+}
+
+fun AssertNearF64(t: ^testing.Test, got: F64, want: F64, tol: F64) {
+	t.Assert(math.Abs(got - want) <= tol, "expected " + want.ToString() + ", got " + got.ToString())
+}
+
+@Test
+fun TestSimdEdgeLengthsElementwiseAndDot(t: ^testing.Test) {
+	// Test lengths spanning 0, scalar tail, SIMD-4, SIMD-8, SIMD-16, and chunk-256 boundaries
+	let lengths: List[I64] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 65, 129, 257, 300]
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		let a32 = List[F32].WithCapacity(n)
+		let b32 = List[F32].WithCapacity(n)
+		let a64 = List[F64].WithCapacity(n)
+		let b64 = List[F64].WithCapacity(n)
+		var expectedDot: F64 = 0.0
+		var i: I64 = 0
+		for i < n {
+			let va = ((i % 19) as F64 - 9.0) * 0.25
+			let vb = ((i % 13) as F64 - 6.0) * 0.5
+			a32.Push(va as F32)
+			b32.Push(vb as F32)
+			a64.Push(va)
+			b64.Push(vb)
+			expectedDot += va * vb
+			i += 1
+		}
+
+		let ta32 = t.AssertOk(FromSliceF32(a32.AsSlice(), [n]))
+		let tb32 = t.AssertOk(FromSliceF32(b32.AsSlice(), [n]))
+		let ta64 = t.AssertOk(FromSliceF64(a64.AsSlice(), [n]))
+		let tb64 = t.AssertOk(FromSliceF64(b64.AsSlice(), [n]))
+
+		// Dot F32 & F64
+		let d32 = t.AssertOk(Dot(ta32, tb32))
+		let d64 = t.AssertOk(Dot(ta64, tb64))
+		AssertNearF64(t, t.AssertOk(d32.ItemF64()), expectedDot, 1e-4)
+		AssertNearF64(t, t.AssertOk(d64.ItemF64()), expectedDot, 1e-10)
+
+		// Add / Sub / Mul / Div / ReLU / Clamp / Abs / Neg / AddScalar / MulScalar
+		let add32 = t.AssertOk(Add(ta32, tb32))
+		let mul32 = t.AssertOk(Mul(ta32, tb32))
+		let relu32 = t.AssertOk(ReLU(ta32))
+		let clamp32 = t.AssertOk(Clamp(ta32, -1.0, 1.0))
+		let abs32 = t.AssertOk(Abs(ta32))
+		let neg32 = t.AssertOk(Neg(ta32))
+		let addSc32 = t.AssertOk(AddScalar(ta32, 2.5))
+		let mulSc32 = t.AssertOk(MulScalar(ta32, -3.0))
+
+		let out32 = t.AssertOk(Zeros([n], .F32))
+		t.AssertOk(AddInto(ta32, tb32, out32))
+		let out64 = t.AssertOk(Zeros([n], .F64))
+		t.AssertOk(MulInto(ta64, tb64, out64))
+
+		i = 0
+		for i < n {
+			let va = a64[i]
+			let vb = b64[i]
+			AssertNearF64(t, t.AssertOk(add32.GetF64([i])), va + vb, 1e-5)
+			AssertNearF64(t, t.AssertOk(out32.GetF64([i])), va + vb, 1e-5)
+			AssertNearF64(t, t.AssertOk(mul32.GetF64([i])), va * vb, 1e-5)
+			AssertNearF64(t, t.AssertOk(out64.GetF64([i])), va * vb, 1e-12)
+			let wantRelu = if va > 0.0 { va } else { 0.0 }
+			AssertNearF64(t, t.AssertOk(relu32.GetF64([i])), wantRelu, 1e-6)
+			let wantClamp = math.Clamp(va, -1.0, 1.0)
+			AssertNearF64(t, t.AssertOk(clamp32.GetF64([i])), wantClamp, 1e-6)
+			AssertNearF64(t, t.AssertOk(abs32.GetF64([i])), math.Abs(va), 1e-6)
+			AssertNearF64(t, t.AssertOk(neg32.GetF64([i])), -va, 1e-6)
+			AssertNearF64(t, t.AssertOk(addSc32.GetF64([i])), va + 2.5, 1e-5)
+			AssertNearF64(t, t.AssertOk(mulSc32.GetF64([i])), va * -3.0, 1e-5)
+			i += 1
+		}
+
+		// In-place aliasing for ReLUInto and AddInto
+		t.AssertOk(ReLUInto(out32, out32))
+		t.AssertOk(AddScalarInto(out32, 1.0, out32))
+		if n > 0 {
+			t.Assert(t.AssertOk(out32.GetF64([0])) >= 1.0)
+		}
+		li += 1
+	}
+}
+
+@Test
+fun TestNaNPropagationAcrossSimdKernels(t: ^testing.Test) {
+	let nan32 = NaNF32()
+	let nan64 = NaNF64()
+
+	// Vector with NaN in lane 2 (middle of SIMD vector) and lane 17 (scalar tail)
+	let xs32 = List[F32].WithCapacity(19)
+	let xs64 = List[F64].WithCapacity(19)
+	var i: I64 = 0
+	for i < 19 {
+		if i == 2 || i == 17 {
+			xs32.Push(nan32)
+			xs64.Push(nan64)
+		} else {
+			xs32.Push(i as F32 - 5.0f32)
+			xs64.Push(i as F64 - 5.0)
+		}
+		i += 1
+	}
+	let t32 = t.AssertOk(FromSliceF32(xs32.AsSlice(), [19]))
+	let t64 = t.AssertOk(FromSliceF64(xs64.AsSlice(), [19]))
+
+	// ReLU, Clamp, Abs, Add, Softmax must all propagate NaN
+	let r32 = t.AssertOk(ReLU(t32))
+	let r64 = t.AssertOk(ReLU(t64))
+	t.Assert(math.IsNaN(t.AssertOk(r32.GetF64([2]))))
+	t.Assert(math.IsNaN(t.AssertOk(r32.GetF64([17]))))
+	t.Assert(math.IsNaN(t.AssertOk(r64.GetF64([2]))))
+	t.Assert(math.IsNaN(t.AssertOk(r64.GetF64([17]))))
+	AssertNearF64(t, t.AssertOk(r32.GetF64([0])), 0.0, 1e-6)
+	AssertNearF64(t, t.AssertOk(r32.GetF64([10])), 5.0, 1e-6)
+
+	let c32 = t.AssertOk(Clamp(t32, -1.0, 1.0))
+	let c64 = t.AssertOk(Clamp(t64, -1.0, 1.0))
+	t.Assert(math.IsNaN(t.AssertOk(c32.GetF64([2]))))
+	t.Assert(math.IsNaN(t.AssertOk(c64.GetF64([17]))))
+
+	let a32 = t.AssertOk(Abs(t32))
+	t.Assert(math.IsNaN(t.AssertOk(a32.GetF64([2]))))
+	AssertNearF64(t, t.AssertOk(a32.GetF64([0])), 5.0, 1e-6)
+
+	let sm32 = t.AssertOk(Softmax(t32, 0))
+	t.Assert(math.IsNaN(t.AssertOk(sm32.GetF64([0]))))
+
+	let ones32 = t.AssertOk(Ones([19], .F32))
+	let dot32 = t.AssertOk(Dot(t32, ones32))
+	t.Assert(math.IsNaN(t.AssertOk(dot32.ItemF64())))
+}
+
+@Test
+fun TestSoftmaxF32SimdAccuracyAndExtremeLogits(t: ^testing.Test) {
+	// Include extreme ranges (large positive, very negative underflow < -88, moderate values)
+	let raw64: List[F64] = [
+		1000.0, 999.0, 998.5, 995.0, 910.0, 0.0, -500.0, 999.75, -100.0, -100.5, -101.0, -102.0,
+		-190.0, -200.0, -100.25, -100.1, -105.0, -100.0,
+	]
+	let t64 = t.AssertOk(FromSliceF64(raw64.AsSlice(), [2, 9]))
+	let t32 = t64.Cast(.F32)
+
+	let refSm = t.AssertOk(Softmax(t64, -1))
+	let gotSm = t.AssertOk(Softmax(t32, -1))
+	let gotInto = t.AssertOk(Zeros([2, 9], .F32))
+	t.AssertOk(SoftmaxInto(t32, -1, gotInto))
+
+	let refLsm = t.AssertOk(LogSoftmax(t64, -1))
+	let gotLsm = t.AssertOk(LogSoftmax(t32, -1))
+
+	var r: I64 = 0
+	for r < 2 {
+		var rowSum: F64 = 0.0
+		var c: I64 = 0
+		for c < 9 {
+			let pRef = t.AssertOk(refSm.GetF64([r, c]))
+			let pGot = t.AssertOk(gotSm.GetF64([r, c]))
+			let pInto = t.AssertOk(gotInto.GetF64([r, c]))
+			t.Assert(math.IsFinite(pGot))
+			AssertNearF64(t, pGot, pRef, 1e-6)
+			AssertNearF64(t, pInto, pGot, 1e-7)
+			rowSum += pGot
+
+			let lpRef = t.AssertOk(refLsm.GetF64([r, c]))
+			let lpGot = t.AssertOk(gotLsm.GetF64([r, c]))
+			AssertNearF64(t, lpGot, lpRef, 1e-4)
+			c += 1
+		}
+		AssertNearF64(t, rowSum, 1.0, 1e-5)
+		r += 1
+	}
+}
+
+@Test
+fun TestIntoApisValidationAndZeroAllocEquivalence(t: ^testing.Test) {
+	// MatMulInto F32 & F64 on non-multiple-of-tile shapes [13, 19] @ [19, 11]
+	let a64 = t.AssertOk(Arange(0.0, 247.0, 1.0, .F64))
+	let aMat64 = t.AssertOk(MulScalar(t.AssertOk(a64.Reshape([13, 19])), 0.01))
+	let b64 = t.AssertOk(Arange(0.0, 209.0, 1.0, .F64))
+	let bMat64 = t.AssertOk(MulScalar(t.AssertOk(b64.Reshape([19, 11])), 0.01))
+
+	let ref64 = t.AssertOk(MatMul(aMat64, bMat64))
+	let out64 = t.AssertOk(Full([13, 11], 999.0, .F64))
+	t.AssertOk(MatMulInto(aMat64, bMat64, out64))
+
+	let ref32 = t.AssertOk(MatMul(aMat64.Cast(.F32), bMat64.Cast(.F32)))
+	let out32 = t.AssertOk(Full([13, 11], 999.0, .F32))
+	t.AssertOk(MatMulInto(aMat64.Cast(.F32), bMat64.Cast(.F32), out32))
+
+	var r: I64 = 0
+	for r < 13 {
+		var c: I64 = 0
+		for c < 11 {
+			AssertNearF64(t, t.AssertOk(out64.GetF64([r, c])), t.AssertOk(ref64.GetF64([r, c])), 1e-12)
+			AssertNearF64(t, t.AssertOk(out32.GetF64([r, c])), t.AssertOk(ref32.GetF64([r, c])), 1e-5)
+			c += 1
+		}
+		r += 1
+	}
+
+	// MatMulInto rejects aliasing, wrong shape, wrong dtype, and non-contiguous output
+	let sq = t.AssertOk(Eye(4, .F32))
+	let aliasErr = t.AssertErr(MatMulInto(sq, sq, sq))
+	t.Assert(aliasErr.kind == .InvalidShape)
+
+	let badShape = t.AssertOk(Zeros([13, 10], .F64))
+	let shErr = t.AssertErr(MatMulInto(aMat64, bMat64, badShape))
+	t.Assert(shErr.kind == .ShapeMismatch)
+
+	let badDtype = t.AssertOk(Zeros([13, 11], .F32))
+	let dtErr = t.AssertErr(MatMulInto(aMat64, bMat64, badDtype))
+	t.Assert(dtErr.kind == .InvalidDType)
+
+	let nonContig = t.AssertOk(t.AssertOk(Zeros([11, 13], .F64)).Transpose2D())
+	let ncErr = t.AssertErr(MatMulInto(aMat64, bMat64, nonContig))
+	t.Assert(ncErr.kind == .NonContiguous)
+
+	// LayerNormInto & RMSNormInto equivalence (with and without affine params)
+	let x = t.AssertOk(t.AssertOk(Arange(1.0, 39.0, 1.0, .F32)).Reshape([2, 19]))
+	let w = t.AssertOk(Full([19], 1.5, .F32))
+	let b = t.AssertOk(Full([19], -0.25, .F32))
+
+	let lnRef = t.AssertOk(LayerNorm(x, .Some(w), .Some(b), 1e-5))
+	let lnOut = t.AssertOk(Zeros([2, 19], .F32))
+	t.AssertOk(LayerNormInto(x, .Some(w), .Some(b), 1e-5, lnOut))
+
+	let rmsRef = t.AssertOk(RMSNorm(x, .Some(w), 1e-5))
+	let rmsOut = t.AssertOk(Zeros([2, 19], .F32))
+	t.AssertOk(RMSNormInto(x, .Some(w), 1e-5, rmsOut))
+
+	r = 0
+	for r < 2 {
+		var c: I64 = 0
+		for c < 19 {
+			AssertNearF64(t, t.AssertOk(lnOut.GetF64([r, c])), t.AssertOk(lnRef.GetF64([r, c])), 1e-6)
+			AssertNearF64(t, t.AssertOk(rmsOut.GetF64([r, c])), t.AssertOk(rmsRef.GetF64([r, c])), 1e-6)
+			c += 1
+		}
+		r += 1
+	}
+
+	// MulScalarInto & DivInto validation
+	let divErr = t.AssertErr(DivInto(x, lnOut, t.AssertOk(Zeros([19, 2], .F32))))
+	t.Assert(divErr.kind == .ShapeMismatch)
+}
+
+@When(BuildTarget.HAS_THREADS) {
+	@Test
+	fun TestConcurrentReadOnlySimdKernels(t: ^testing.Test) {
+		// Exercise MatMul, Softmax, Dot, and Add concurrently across coroutines for --race verification
+		let a = t.AssertOk(MulScalar(t.AssertOk(t.AssertOk(Arange(0.0, 256.0, 1.0, .F32)).Reshape([16, 16])), 0.01))
+		let b = t.AssertOk(MulScalar(t.AssertOk(t.AssertOk(Arange(1.0, 257.0, 1.0, .F32)).Reshape([16, 16])), 0.01))
+		let refMm = t.AssertOk(MatMul(a, b))
+		let refVal = t.AssertOk(refMm.GetF64([7, 9]))
+
+		let t1 = spawn {
+			var i: I64 = 0
+			var acc: F64 = 0.0
+			for i < 8 {
+				let c = match MatMul(a, b) {
+					.Ok(v) => v
+					.Err(_) => panic "concurrent MatMul failed"
+				}
+				acc += match c.GetF64([7, 9]) {
+					.Ok(v) => v
+					.Err(_) => 0.0
+				}
+				i += 1
+			}
+			acc / 8.0
+		}
+		let t2 = spawn {
+			var i: I64 = 0
+			var sum: F64 = 0.0
+			for i < 8 {
+				let sm = match Softmax(a, -1) {
+					.Ok(v) => v
+					.Err(_) => panic "concurrent Softmax failed"
+				}
+				sum += SumAll(sm)
+				i += 1
+			}
+			sum / 8.0
+		}
+		let v1 = t1.Join()
+		let v2 = t2.Join()
+		AssertNearF64(t, v1, refVal, 1e-5)
+		AssertNearF64(t, v2, 16.0, 1e-4)
+	}
+}

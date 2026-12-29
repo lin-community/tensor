@@ -1,0 +1,393 @@
+//! Zero-GC SIMD normalization kernels (`RMSNorm`, `LayerNorm`) over `fixed` raw pointers (`tensor.nn`).
+@file:NoGC
+@file:Unsafe
+
+import core.math
+import core.simd
+
+// --- RMSNorm / LayerNorm SIMD Kernels ---
+
+@NoGC
+unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64, d: I64, eps: F64) {
+	let invD = 1.0 / d as F64
+	var r: I64 = 0
+	for r < rows {
+		let sRow = src + r * d
+		let dRow = dst + r * d
+		var sumSq: F64 = 0.0
+		var j: I64 = 0
+		for j + 16 <= d {
+			let chunkEnd = math.MinI64(j + 256, d - (d - j) % 16)
+			var a0 = simd.F32x4.Zero()
+			var a1 = simd.F32x4.Zero()
+			var a2 = simd.F32x4.Zero()
+			var a3 = simd.F32x4.Zero()
+			for j < chunkEnd {
+				unsafe {
+					let v0 = simd.F32x4.Load(sRow + j)
+					let v1 = simd.F32x4.Load(sRow + j + 4)
+					let v2 = simd.F32x4.Load(sRow + j + 8)
+					let v3 = simd.F32x4.Load(sRow + j + 12)
+					a0 = v0.Fma(v0, a0)
+					a1 = v1.Fma(v1, a1)
+					a2 = v2.Fma(v2, a2)
+					a3 = v3.Fma(v3, a3)
+				}
+				j += 16
+			}
+			sumSq += (a0 + a1 + (a2 + a3)).Sum() as F64
+		}
+		for j < d {
+			unsafe {
+				let v = *(sRow + j) as F64
+				sumSq += v * v
+			}
+			j += 1
+		}
+		let invRms = (1.0 / math.Sqrt(sumSq * invD + eps)) as F32
+		let invV = simd.F32x4.Splat(invRms)
+		j = 0
+		if hasW {
+			for j + 16 <= d {
+				unsafe {
+					(simd.F32x4.Load(sRow + j) * invV * simd.F32x4.Load(wPtr + j)).Store(dRow + j)
+					(simd.F32x4.Load(sRow + j + 4) * invV * simd.F32x4.Load(wPtr + j + 4)).Store(dRow + j + 4)
+					(simd.F32x4.Load(sRow + j + 8) * invV * simd.F32x4.Load(wPtr + j + 8)).Store(dRow + j + 8)
+					(simd.F32x4.Load(sRow + j + 12) * invV * simd.F32x4.Load(wPtr + j + 12)).Store(dRow + j + 12)
+				}
+				j += 16
+			}
+			for j + 4 <= d {
+				unsafe {
+					(simd.F32x4.Load(sRow + j) * invV * simd.F32x4.Load(wPtr + j)).Store(dRow + j)
+				}
+				j += 4
+			}
+			for j < d {
+				unsafe {
+					*(dRow + j) = *(sRow + j) * invRms * *(wPtr + j)
+				}
+				j += 1
+			}
+		} else {
+			for j + 16 <= d {
+				unsafe {
+					(simd.F32x4.Load(sRow + j) * invV).Store(dRow + j)
+					(simd.F32x4.Load(sRow + j + 4) * invV).Store(dRow + j + 4)
+					(simd.F32x4.Load(sRow + j + 8) * invV).Store(dRow + j + 8)
+					(simd.F32x4.Load(sRow + j + 12) * invV).Store(dRow + j + 12)
+				}
+				j += 16
+			}
+			for j + 4 <= d {
+				unsafe {
+					(simd.F32x4.Load(sRow + j) * invV).Store(dRow + j)
+				}
+				j += 4
+			}
+			for j < d {
+				unsafe {
+					*(dRow + j) = *(sRow + j) * invRms
+				}
+				j += 1
+			}
+		}
+		r += 1
+	}
+}
+
+@NoGC
+unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64, d: I64, eps: F64) {
+	let invD = 1.0 / d as F64
+	var r: I64 = 0
+	for r < rows {
+		let sRow = src + r * d
+		let dRow = dst + r * d
+		var a0 = simd.F64x2.Zero()
+		var a1 = simd.F64x2.Zero()
+		var a2 = simd.F64x2.Zero()
+		var a3 = simd.F64x2.Zero()
+		var j: I64 = 0
+		for j + 8 <= d {
+			unsafe {
+				let v0 = simd.F64x2.Load(sRow + j)
+				let v1 = simd.F64x2.Load(sRow + j + 2)
+				let v2 = simd.F64x2.Load(sRow + j + 4)
+				let v3 = simd.F64x2.Load(sRow + j + 6)
+				a0 = v0.Fma(v0, a0)
+				a1 = v1.Fma(v1, a1)
+				a2 = v2.Fma(v2, a2)
+				a3 = v3.Fma(v3, a3)
+			}
+			j += 8
+		}
+		var sumSq = (a0 + a1 + (a2 + a3)).Sum()
+		for j < d {
+			unsafe {
+				let v = *(sRow + j)
+				sumSq += v * v
+			}
+			j += 1
+		}
+		let invRms = 1.0 / math.Sqrt(sumSq * invD + eps)
+		let invV = simd.F64x2.Splat(invRms)
+		j = 0
+		if hasW {
+			for j + 8 <= d {
+				unsafe {
+					(simd.F64x2.Load(sRow + j) * invV * simd.F64x2.Load(wPtr + j)).Store(dRow + j)
+					(simd.F64x2.Load(sRow + j + 2) * invV * simd.F64x2.Load(wPtr + j + 2)).Store(dRow + j + 2)
+					(simd.F64x2.Load(sRow + j + 4) * invV * simd.F64x2.Load(wPtr + j + 4)).Store(dRow + j + 4)
+					(simd.F64x2.Load(sRow + j + 6) * invV * simd.F64x2.Load(wPtr + j + 6)).Store(dRow + j + 6)
+				}
+				j += 8
+			}
+			for j + 2 <= d {
+				unsafe {
+					(simd.F64x2.Load(sRow + j) * invV * simd.F64x2.Load(wPtr + j)).Store(dRow + j)
+				}
+				j += 2
+			}
+			for j < d {
+				unsafe {
+					*(dRow + j) = *(sRow + j) * invRms * *(wPtr + j)
+				}
+				j += 1
+			}
+		} else {
+			for j + 8 <= d {
+				unsafe {
+					(simd.F64x2.Load(sRow + j) * invV).Store(dRow + j)
+					(simd.F64x2.Load(sRow + j + 2) * invV).Store(dRow + j + 2)
+					(simd.F64x2.Load(sRow + j + 4) * invV).Store(dRow + j + 4)
+					(simd.F64x2.Load(sRow + j + 6) * invV).Store(dRow + j + 6)
+				}
+				j += 8
+			}
+			for j + 2 <= d {
+				unsafe {
+					(simd.F64x2.Load(sRow + j) * invV).Store(dRow + j)
+				}
+				j += 2
+			}
+			for j < d {
+				unsafe {
+					*(dRow + j) = *(sRow + j) * invRms
+				}
+				j += 1
+			}
+		}
+		r += 1
+	}
+}
+
+@NoGC
+unsafe fun LayerNormF32Ptr(
+	src: *F32,
+	dst: *F32,
+	wPtr: *F32,
+	hasW: Bool,
+	bPtr: *F32,
+	hasB: Bool,
+	rows: I64,
+	d: I64,
+	eps: F64,
+) {
+	let invD = 1.0 / d as F64
+	var r: I64 = 0
+	for r < rows {
+		let sRow = src + r * d
+		let dRow = dst + r * d
+		var sum: F64 = 0.0
+		var j: I64 = 0
+		for j + 16 <= d {
+			let chunkEnd = math.MinI64(j + 256, d - (d - j) % 16)
+			var a0 = simd.F32x4.Zero()
+			var a1 = simd.F32x4.Zero()
+			var a2 = simd.F32x4.Zero()
+			var a3 = simd.F32x4.Zero()
+			for j < chunkEnd {
+				unsafe {
+					a0 = a0 + simd.F32x4.Load(sRow + j)
+					a1 = a1 + simd.F32x4.Load(sRow + j + 4)
+					a2 = a2 + simd.F32x4.Load(sRow + j + 8)
+					a3 = a3 + simd.F32x4.Load(sRow + j + 12)
+				}
+				j += 16
+			}
+			sum += (a0 + a1 + (a2 + a3)).Sum() as F64
+		}
+		for j < d {
+			unsafe {
+				sum += *(sRow + j) as F64
+			}
+			j += 1
+		}
+		let mean64 = sum * invD
+		let mean32 = mean64 as F32
+		let meanV = simd.F32x4.Splat(mean32)
+
+		var m2: F64 = 0.0
+		j = 0
+		for j + 16 <= d {
+			let chunkEnd = math.MinI64(j + 256, d - (d - j) % 16)
+			var v0 = simd.F32x4.Zero()
+			var v1 = simd.F32x4.Zero()
+			var v2 = simd.F32x4.Zero()
+			var v3 = simd.F32x4.Zero()
+			for j < chunkEnd {
+				unsafe {
+					let d0 = simd.F32x4.Load(sRow + j) - meanV
+					let d1 = simd.F32x4.Load(sRow + j + 4) - meanV
+					let d2 = simd.F32x4.Load(sRow + j + 8) - meanV
+					let d3 = simd.F32x4.Load(sRow + j + 12) - meanV
+					v0 = d0.Fma(d0, v0)
+					v1 = d1.Fma(d1, v1)
+					v2 = d2.Fma(d2, v2)
+					v3 = d3.Fma(d3, v3)
+				}
+				j += 16
+			}
+			m2 += (v0 + v1 + (v2 + v3)).Sum() as F64
+		}
+		for j < d {
+			unsafe {
+				let diff = *(sRow + j) as F64 - mean64
+				m2 += diff * diff
+			}
+			j += 1
+		}
+
+		let invStd = (1.0 / math.Sqrt(m2 * invD + eps)) as F32
+		let invV = simd.F32x4.Splat(invStd)
+		j = 0
+		for j + 4 <= d {
+			unsafe {
+				var norm = (simd.F32x4.Load(sRow + j) - meanV) * invV
+				if hasW {
+					norm = norm * simd.F32x4.Load(wPtr + j)
+				}
+				if hasB {
+					norm = norm + simd.F32x4.Load(bPtr + j)
+				}
+				norm.Store(dRow + j)
+			}
+			j += 4
+		}
+		for j < d {
+			unsafe {
+				var norm = (*(sRow + j) - mean32) * invStd
+				if hasW {
+					norm = norm * *(wPtr + j)
+				}
+				if hasB {
+					norm = norm + *(bPtr + j)
+				}
+				*(dRow + j) = norm
+			}
+			j += 1
+		}
+		r += 1
+	}
+}
+
+@NoGC
+unsafe fun LayerNormF64Ptr(
+	src: *F64,
+	dst: *F64,
+	wPtr: *F64,
+	hasW: Bool,
+	bPtr: *F64,
+	hasB: Bool,
+	rows: I64,
+	d: I64,
+	eps: F64,
+) {
+	let invD = 1.0 / d as F64
+	var r: I64 = 0
+	for r < rows {
+		let sRow = src + r * d
+		let dRow = dst + r * d
+		var s0 = simd.F64x2.Zero()
+		var s1 = simd.F64x2.Zero()
+		var s2 = simd.F64x2.Zero()
+		var s3 = simd.F64x2.Zero()
+		var j: I64 = 0
+		for j + 8 <= d {
+			unsafe {
+				s0 = s0 + simd.F64x2.Load(sRow + j)
+				s1 = s1 + simd.F64x2.Load(sRow + j + 2)
+				s2 = s2 + simd.F64x2.Load(sRow + j + 4)
+				s3 = s3 + simd.F64x2.Load(sRow + j + 6)
+			}
+			j += 8
+		}
+		var sum = (s0 + s1 + (s2 + s3)).Sum()
+		for j < d {
+			unsafe {
+				sum += *(sRow + j)
+			}
+			j += 1
+		}
+		let mean = sum * invD
+		let meanV = simd.F64x2.Splat(mean)
+
+		var v0 = simd.F64x2.Zero()
+		var v1 = simd.F64x2.Zero()
+		var v2 = simd.F64x2.Zero()
+		var v3 = simd.F64x2.Zero()
+		j = 0
+		for j + 8 <= d {
+			unsafe {
+				let d0 = simd.F64x2.Load(sRow + j) - meanV
+				let d1 = simd.F64x2.Load(sRow + j + 2) - meanV
+				let d2 = simd.F64x2.Load(sRow + j + 4) - meanV
+				let d3 = simd.F64x2.Load(sRow + j + 6) - meanV
+				v0 = d0.Fma(d0, v0)
+				v1 = d1.Fma(d1, v1)
+				v2 = d2.Fma(d2, v2)
+				v3 = d3.Fma(d3, v3)
+			}
+			j += 8
+		}
+		var m2 = (v0 + v1 + (v2 + v3)).Sum()
+		for j < d {
+			unsafe {
+				let diff = *(sRow + j) - mean
+				m2 += diff * diff
+			}
+			j += 1
+		}
+
+		let invStd = 1.0 / math.Sqrt(m2 * invD + eps)
+		let invV = simd.F64x2.Splat(invStd)
+		j = 0
+		for j + 2 <= d {
+			unsafe {
+				var norm = (simd.F64x2.Load(sRow + j) - meanV) * invV
+				if hasW {
+					norm = norm * simd.F64x2.Load(wPtr + j)
+				}
+				if hasB {
+					norm = norm + simd.F64x2.Load(bPtr + j)
+				}
+				norm.Store(dRow + j)
+			}
+			j += 2
+		}
+		for j < d {
+			unsafe {
+				var norm = (*(sRow + j) - mean) * invStd
+				if hasW {
+					norm = norm * *(wPtr + j)
+				}
+				if hasB {
+					norm = norm + *(bPtr + j)
+				}
+				*(dRow + j) = norm
+			}
+			j += 1
+		}
+		r += 1
+	}
+}

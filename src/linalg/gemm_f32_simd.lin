@@ -1,0 +1,354 @@
+//! Zero-GC F32 SIMD cache-blocked GEMM (4x8 FMA micro-kernel) and F32 dot product (`tensor.linalg`).
+@file:NoGC
+@file:Unsafe
+
+import core.math
+import core.simd
+
+const TILE_M_F32: I64 = 64
+const TILE_N_F32: I64 = 64
+const TILE_K_F32: I64 = 128
+
+/// Packs `A[0..mc, 0..kc]` into 4-row interleaved panels of size `4 * kc` (zero-padded to multiple of 4 rows).
+@NoGC
+unsafe fun PackPanelAF32(a: *F32, aRowS: I64, aColS: I64, mc: I64, kc: I64, packA: *F32) {
+	var dst = packA
+	var i: I64 = 0
+	for i + 4 <= mc {
+		let r0 = a + i * aRowS
+		let r1 = r0 + aRowS
+		let r2 = r1 + aRowS
+		let r3 = r2 + aRowS
+		if aColS == 1 {
+			var p: I64 = 0
+			for p < kc {
+				unsafe {
+					*(dst + 0) = *(r0 + p)
+					*(dst + 1) = *(r1 + p)
+					*(dst + 2) = *(r2 + p)
+					*(dst + 3) = *(r3 + p)
+				}
+				dst = dst + 4
+				p += 1
+			}
+		} else {
+			var p: I64 = 0
+			for p < kc {
+				let off = p * aColS
+				unsafe {
+					*(dst + 0) = *(r0 + off)
+					*(dst + 1) = *(r1 + off)
+					*(dst + 2) = *(r2 + off)
+					*(dst + 3) = *(r3 + off)
+				}
+				dst = dst + 4
+				p += 1
+			}
+		}
+		i += 4
+	}
+	if i < mc {
+		let rem = mc - i
+		var p: I64 = 0
+		for p < kc {
+			let colOff = p * aColS
+			unsafe {
+				*(dst + 0) = *(a + i * aRowS + colOff)
+				*(dst + 1) = if rem > 1 {
+					*(a + (i + 1) * aRowS + colOff)
+				} else {
+					0.0f32
+				}
+				*(dst + 2) = if rem > 2 {
+					*(a + (i + 2) * aRowS + colOff)
+				} else {
+					0.0f32
+				}
+				*(dst + 3) = 0.0f32
+			}
+			dst = dst + 4
+			p += 1
+		}
+	}
+}
+
+/// Packs `B[0..kc, 0..nc]` into 8-column contiguous strips of size `kc * 8` (zero-padded to multiple of 8 cols).
+@NoGC
+unsafe fun PackPanelBF32(b: *F32, bRowS: I64, bColS: I64, kc: I64, nc: I64, packB: *F32) {
+	var dst = packB
+	var j: I64 = 0
+	for j + 8 <= nc {
+		if bColS == 1 {
+			var p: I64 = 0
+			for p < kc {
+				let src = b + p * bRowS + j
+				unsafe {
+					let v0 = simd.F32x4.Load(src)
+					let v1 = simd.F32x4.Load(src + 4)
+					v0.Store(dst)
+					v1.Store(dst + 4)
+				}
+				dst = dst + 8
+				p += 1
+			}
+		} else {
+			var p: I64 = 0
+			for p < kc {
+				let row = b + p * bRowS + j * bColS
+				unsafe {
+					*(dst + 0) = *(row + 0 * bColS)
+					*(dst + 1) = *(row + 1 * bColS)
+					*(dst + 2) = *(row + 2 * bColS)
+					*(dst + 3) = *(row + 3 * bColS)
+					*(dst + 4) = *(row + 4 * bColS)
+					*(dst + 5) = *(row + 5 * bColS)
+					*(dst + 6) = *(row + 6 * bColS)
+					*(dst + 7) = *(row + 7 * bColS)
+				}
+				dst = dst + 8
+				p += 1
+			}
+		}
+		j += 8
+	}
+	if j < nc {
+		let rem = nc - j
+		var p: I64 = 0
+		for p < kc {
+			let row = b + p * bRowS + j * bColS
+			var c: I64 = 0
+			for c < rem {
+				unsafe {
+					*(dst + c) = *(row + c * bColS)
+				}
+				c += 1
+			}
+			for c < 8 {
+				unsafe {
+					*(dst + c) = 0.0f32
+				}
+				c += 1
+			}
+			dst = dst + 8
+			p += 1
+		}
+	}
+}
+
+/// 4x8 `F32x4` FMA register-blocked micro-kernel accumulating into `C[mr x nr]` (with `mr <= 4`, `nr <= 8`).
+@NoGC
+unsafe fun MicroKernel4x8F32(apInit: *F32, bpInit: *F32, c: *F32, ldc: I64, kc: I64, mr: I64, nr: I64) {
+	var c00 = simd.F32x4.Zero()
+	var c01 = simd.F32x4.Zero()
+	var c10 = simd.F32x4.Zero()
+	var c11 = simd.F32x4.Zero()
+	var c20 = simd.F32x4.Zero()
+	var c21 = simd.F32x4.Zero()
+	var c30 = simd.F32x4.Zero()
+	var c31 = simd.F32x4.Zero()
+
+	var ap = apInit
+	var bp = bpInit
+	var p: I64 = 0
+	for p + 2 <= kc {
+		unsafe {
+			let b00 = simd.F32x4.Load(bp)
+			let b01 = simd.F32x4.Load(bp + 4)
+			let a00 = simd.F32x4.Splat(*(ap + 0))
+			c00 = a00.Fma(b00, c00)
+			c01 = a00.Fma(b01, c01)
+			let a01 = simd.F32x4.Splat(*(ap + 1))
+			c10 = a01.Fma(b00, c10)
+			c11 = a01.Fma(b01, c11)
+			let a02 = simd.F32x4.Splat(*(ap + 2))
+			c20 = a02.Fma(b00, c20)
+			c21 = a02.Fma(b01, c21)
+			let a03 = simd.F32x4.Splat(*(ap + 3))
+			c30 = a03.Fma(b00, c30)
+			c31 = a03.Fma(b01, c31)
+
+			let b10 = simd.F32x4.Load(bp + 8)
+			let b11 = simd.F32x4.Load(bp + 12)
+			let a10 = simd.F32x4.Splat(*(ap + 4))
+			c00 = a10.Fma(b10, c00)
+			c01 = a10.Fma(b11, c01)
+			let a11 = simd.F32x4.Splat(*(ap + 5))
+			c10 = a11.Fma(b10, c10)
+			c11 = a11.Fma(b11, c11)
+			let a12 = simd.F32x4.Splat(*(ap + 6))
+			c20 = a12.Fma(b10, c20)
+			c21 = a12.Fma(b11, c21)
+			let a13 = simd.F32x4.Splat(*(ap + 7))
+			c30 = a13.Fma(b10, c30)
+			c31 = a13.Fma(b11, c31)
+		}
+		ap = ap + 8
+		bp = bp + 16
+		p += 2
+	}
+	for p < kc {
+		unsafe {
+			let b0 = simd.F32x4.Load(bp)
+			let b1 = simd.F32x4.Load(bp + 4)
+			let a0 = simd.F32x4.Splat(*(ap + 0))
+			c00 = a0.Fma(b0, c00)
+			c01 = a0.Fma(b1, c01)
+			let a1 = simd.F32x4.Splat(*(ap + 1))
+			c10 = a1.Fma(b0, c10)
+			c11 = a1.Fma(b1, c11)
+			let a2 = simd.F32x4.Splat(*(ap + 2))
+			c20 = a2.Fma(b0, c20)
+			c21 = a2.Fma(b1, c21)
+			let a3 = simd.F32x4.Splat(*(ap + 3))
+			c30 = a3.Fma(b0, c30)
+			c31 = a3.Fma(b1, c31)
+		}
+		ap = ap + 4
+		bp = bp + 8
+		p += 1
+	}
+
+	if mr == 4 && nr == 8 {
+		let r0 = c
+		let r1 = r0 + ldc
+		let r2 = r1 + ldc
+		let r3 = r2 + ldc
+		unsafe {
+			(simd.F32x4.Load(r0) + c00).Store(r0)
+			(simd.F32x4.Load(r0 + 4) + c01).Store(r0 + 4)
+			(simd.F32x4.Load(r1) + c10).Store(r1)
+			(simd.F32x4.Load(r1 + 4) + c11).Store(r1 + 4)
+			(simd.F32x4.Load(r2) + c20).Store(r2)
+			(simd.F32x4.Load(r2 + 4) + c21).Store(r2 + 4)
+			(simd.F32x4.Load(r3) + c30).Store(r3)
+			(simd.F32x4.Load(r3 + 4) + c31).Store(r3 + 4)
+		}
+		return
+	}
+
+	var tmp = Array[F32, 32].Zero()
+	unsafe {
+		let tp = tmp.AsPtr()
+		c00.Store(tp)
+		c01.Store(tp + 4)
+		c10.Store(tp + 8)
+		c11.Store(tp + 12)
+		c20.Store(tp + 16)
+		c21.Store(tp + 20)
+		c30.Store(tp + 24)
+		c31.Store(tp + 28)
+		var r: I64 = 0
+		for r < mr {
+			let dstRow = c + r * ldc
+			let srcRow = tp + r * 8
+			var col: I64 = 0
+			for col < nr {
+				*(dstRow + col) = *(dstRow + col) + *(srcRow + col)
+				col += 1
+			}
+			r += 1
+		}
+	}
+}
+
+/// Cache-blocked `@NoGC` GEMM accumulating `C[m x n] += A[m x k] * B[k x n]` for `F32`.
+@NoGC
+unsafe fun GemmKernelF32Ptr(
+	a: *F32,
+	aRowS: I64,
+	aColS: I64,
+	b: *F32,
+	bRowS: I64,
+	bColS: I64,
+	c: *F32,
+	m: I64,
+	k: I64,
+	n: I64,
+	packA: *F32,
+	packB: *F32,
+) {
+	if m == 0 || n == 0 || k == 0 {
+		return
+	}
+	var jc: I64 = 0
+	for jc < n {
+		let nc = math.MinI64(TILE_N_F32, n - jc)
+		var pc: I64 = 0
+		for pc < k {
+			let kc = math.MinI64(TILE_K_F32, k - pc)
+			unsafe {
+				PackPanelBF32(b + pc * bRowS + jc * bColS, bRowS, bColS, kc, nc, packB)
+			}
+			var ic: I64 = 0
+			for ic < m {
+				let mc = math.MinI64(TILE_M_F32, m - ic)
+				unsafe {
+					PackPanelAF32(a + ic * aRowS + pc * aColS, aRowS, aColS, mc, kc, packA)
+				}
+				var jr: I64 = 0
+				var stripIdx: I64 = 0
+				for jr < nc {
+					let nr = math.MinI64(8, nc - jr)
+					let bp = packB + stripIdx * kc * 8
+					var ir: I64 = 0
+					var panelIdx: I64 = 0
+					for ir < mc {
+						let mr = math.MinI64(4, mc - ir)
+						let ap = packA + panelIdx * kc * 4
+						let cp = c + (ic + ir) * n + (jc + jr)
+						unsafe {
+							MicroKernel4x8F32(ap, bp, cp, n, kc, mr, nr)
+						}
+						ir += 4
+						panelIdx += 1
+					}
+					jr += 8
+					stripIdx += 1
+				}
+				ic += mc
+			}
+			pc += kc
+		}
+		jc += nc
+	}
+}
+
+/// 4-way unrolled `F32x4` FMA dot product with periodic `F64` chunk flush (every 256 elements)
+/// combining full NEON throughput with `F64`-grade summation accuracy on long vectors.
+@NoGC
+unsafe fun DotContigF32Ptr(a: *F32, b: *F32, n: I64) -> F64 {
+	var total: F64 = 0.0
+	var i: I64 = 0
+	for i + 16 <= n {
+		let chunkEnd = math.MinI64(i + 256, n - (n - i) % 16)
+		var acc0 = simd.F32x4.Zero()
+		var acc1 = simd.F32x4.Zero()
+		var acc2 = simd.F32x4.Zero()
+		var acc3 = simd.F32x4.Zero()
+		for i < chunkEnd {
+			unsafe {
+				acc0 = simd.F32x4.Load(a + i).Fma(simd.F32x4.Load(b + i), acc0)
+				acc1 = simd.F32x4.Load(a + i + 4).Fma(simd.F32x4.Load(b + i + 4), acc1)
+				acc2 = simd.F32x4.Load(a + i + 8).Fma(simd.F32x4.Load(b + i + 8), acc2)
+				acc3 = simd.F32x4.Load(a + i + 12).Fma(simd.F32x4.Load(b + i + 12), acc3)
+			}
+			i += 16
+		}
+		total += (acc0 + acc1 + (acc2 + acc3)).Sum() as F64
+	}
+	var tailAcc = simd.F32x4.Zero()
+	for i + 4 <= n {
+		unsafe {
+			tailAcc = simd.F32x4.Load(a + i).Fma(simd.F32x4.Load(b + i), tailAcc)
+		}
+		i += 4
+	}
+	total += tailAcc.Sum() as F64
+	for i < n {
+		unsafe {
+			total += *(a + i) as F64 * *(b + i) as F64
+		}
+		i += 1
+	}
+	total
+}

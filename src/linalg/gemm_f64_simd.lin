@@ -1,0 +1,425 @@
+//! Zero-GC F64/I64 SIMD cache-blocked GEMM (4x4 FMA micro-kernel) and F64 dot product (`tensor.linalg`).
+@file:NoGC
+@file:Unsafe
+
+import core.math
+import core.simd
+
+const TILE_M_F64: I64 = 64
+const TILE_N_F64: I64 = 64
+const TILE_K_F64: I64 = 64
+const TILE_I64: I64 = 64
+
+/// Packs `A[0..mc, 0..kc]` into 4-row interleaved panels of size `4 * kc` for `F64`.
+@NoGC
+unsafe fun PackPanelAF64(a: *F64, aRowS: I64, aColS: I64, mc: I64, kc: I64, packA: *F64) {
+	var dst = packA
+	var i: I64 = 0
+	for i + 4 <= mc {
+		let r0 = a + i * aRowS
+		let r1 = r0 + aRowS
+		let r2 = r1 + aRowS
+		let r3 = r2 + aRowS
+		if aColS == 1 {
+			var p: I64 = 0
+			for p < kc {
+				unsafe {
+					*(dst + 0) = *(r0 + p)
+					*(dst + 1) = *(r1 + p)
+					*(dst + 2) = *(r2 + p)
+					*(dst + 3) = *(r3 + p)
+				}
+				dst = dst + 4
+				p += 1
+			}
+		} else {
+			var p: I64 = 0
+			for p < kc {
+				let off = p * aColS
+				unsafe {
+					*(dst + 0) = *(r0 + off)
+					*(dst + 1) = *(r1 + off)
+					*(dst + 2) = *(r2 + off)
+					*(dst + 3) = *(r3 + off)
+				}
+				dst = dst + 4
+				p += 1
+			}
+		}
+		i += 4
+	}
+	if i < mc {
+		let rem = mc - i
+		var p: I64 = 0
+		for p < kc {
+			let colOff = p * aColS
+			unsafe {
+				*(dst + 0) = *(a + i * aRowS + colOff)
+				*(dst + 1) = if rem > 1 {
+					*(a + (i + 1) * aRowS + colOff)
+				} else {
+					0.0
+				}
+				*(dst + 2) = if rem > 2 {
+					*(a + (i + 2) * aRowS + colOff)
+				} else {
+					0.0
+				}
+				*(dst + 3) = 0.0
+			}
+			dst = dst + 4
+			p += 1
+		}
+	}
+}
+
+/// Packs `B[0..kc, 0..nc]` into 4-column contiguous strips of size `kc * 4` for `F64`.
+@NoGC
+unsafe fun PackPanelBF64(b: *F64, bRowS: I64, bColS: I64, kc: I64, nc: I64, packB: *F64) {
+	var dst = packB
+	var j: I64 = 0
+	for j + 4 <= nc {
+		if bColS == 1 {
+			var p: I64 = 0
+			for p < kc {
+				let src = b + p * bRowS + j
+				unsafe {
+					let v0 = simd.F64x2.Load(src)
+					let v1 = simd.F64x2.Load(src + 2)
+					v0.Store(dst)
+					v1.Store(dst + 2)
+				}
+				dst = dst + 4
+				p += 1
+			}
+		} else {
+			var p: I64 = 0
+			for p < kc {
+				let row = b + p * bRowS + j * bColS
+				unsafe {
+					*(dst + 0) = *(row + 0 * bColS)
+					*(dst + 1) = *(row + 1 * bColS)
+					*(dst + 2) = *(row + 2 * bColS)
+					*(dst + 3) = *(row + 3 * bColS)
+				}
+				dst = dst + 4
+				p += 1
+			}
+		}
+		j += 4
+	}
+	if j < nc {
+		let rem = nc - j
+		var p: I64 = 0
+		for p < kc {
+			let row = b + p * bRowS + j * bColS
+			var c: I64 = 0
+			for c < rem {
+				unsafe {
+					*(dst + c) = *(row + c * bColS)
+				}
+				c += 1
+			}
+			for c < 4 {
+				unsafe {
+					*(dst + c) = 0.0
+				}
+				c += 1
+			}
+			dst = dst + 4
+			p += 1
+		}
+	}
+}
+
+/// 4x4 `F64x2` FMA register-blocked micro-kernel accumulating into `C[mr x nr]` (with `mr <= 4`, `nr <= 4`).
+@NoGC
+unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: I64, mr: I64, nr: I64) {
+	var c00 = simd.F64x2.Zero()
+	var c01 = simd.F64x2.Zero()
+	var c10 = simd.F64x2.Zero()
+	var c11 = simd.F64x2.Zero()
+	var c20 = simd.F64x2.Zero()
+	var c21 = simd.F64x2.Zero()
+	var c30 = simd.F64x2.Zero()
+	var c31 = simd.F64x2.Zero()
+
+	var ap = apInit
+	var bp = bpInit
+	var p: I64 = 0
+	for p + 2 <= kc {
+		unsafe {
+			let b00 = simd.F64x2.Load(bp)
+			let b01 = simd.F64x2.Load(bp + 2)
+			let a00 = simd.F64x2.Splat(*(ap + 0))
+			c00 = a00.Fma(b00, c00)
+			c01 = a00.Fma(b01, c01)
+			let a01 = simd.F64x2.Splat(*(ap + 1))
+			c10 = a01.Fma(b00, c10)
+			c11 = a01.Fma(b01, c11)
+			let a02 = simd.F64x2.Splat(*(ap + 2))
+			c20 = a02.Fma(b00, c20)
+			c21 = a02.Fma(b01, c21)
+			let a03 = simd.F64x2.Splat(*(ap + 3))
+			c30 = a03.Fma(b00, c30)
+			c31 = a03.Fma(b01, c31)
+
+			let b10 = simd.F64x2.Load(bp + 4)
+			let b11 = simd.F64x2.Load(bp + 6)
+			let a10 = simd.F64x2.Splat(*(ap + 4))
+			c00 = a10.Fma(b10, c00)
+			c01 = a10.Fma(b11, c01)
+			let a11 = simd.F64x2.Splat(*(ap + 5))
+			c10 = a11.Fma(b10, c10)
+			c11 = a11.Fma(b11, c11)
+			let a12 = simd.F64x2.Splat(*(ap + 6))
+			c20 = a12.Fma(b10, c20)
+			c21 = a12.Fma(b11, c21)
+			let a13 = simd.F64x2.Splat(*(ap + 7))
+			c30 = a13.Fma(b10, c30)
+			c31 = a13.Fma(b11, c31)
+		}
+		ap = ap + 8
+		bp = bp + 8
+		p += 2
+	}
+	for p < kc {
+		unsafe {
+			let b0 = simd.F64x2.Load(bp)
+			let b1 = simd.F64x2.Load(bp + 2)
+			let a0 = simd.F64x2.Splat(*(ap + 0))
+			c00 = a0.Fma(b0, c00)
+			c01 = a0.Fma(b1, c01)
+			let a1 = simd.F64x2.Splat(*(ap + 1))
+			c10 = a1.Fma(b0, c10)
+			c11 = a1.Fma(b1, c11)
+			let a2 = simd.F64x2.Splat(*(ap + 2))
+			c20 = a2.Fma(b0, c20)
+			c21 = a2.Fma(b1, c21)
+			let a3 = simd.F64x2.Splat(*(ap + 3))
+			c30 = a3.Fma(b0, c30)
+			c31 = a3.Fma(b1, c31)
+		}
+		ap = ap + 4
+		bp = bp + 4
+		p += 1
+	}
+
+	if mr == 4 && nr == 4 {
+		let r0 = c
+		let r1 = r0 + ldc
+		let r2 = r1 + ldc
+		let r3 = r2 + ldc
+		unsafe {
+			(simd.F64x2.Load(r0) + c00).Store(r0)
+			(simd.F64x2.Load(r0 + 2) + c01).Store(r0 + 2)
+			(simd.F64x2.Load(r1) + c10).Store(r1)
+			(simd.F64x2.Load(r1 + 2) + c11).Store(r1 + 2)
+			(simd.F64x2.Load(r2) + c20).Store(r2)
+			(simd.F64x2.Load(r2 + 2) + c21).Store(r2 + 2)
+			(simd.F64x2.Load(r3) + c30).Store(r3)
+			(simd.F64x2.Load(r3 + 2) + c31).Store(r3 + 2)
+		}
+		return
+	}
+
+	var tmp = Array[F64, 16].Zero()
+	unsafe {
+		let tp = tmp.AsPtr()
+		c00.Store(tp)
+		c01.Store(tp + 2)
+		c10.Store(tp + 4)
+		c11.Store(tp + 6)
+		c20.Store(tp + 8)
+		c21.Store(tp + 10)
+		c30.Store(tp + 12)
+		c31.Store(tp + 14)
+		var r: I64 = 0
+		for r < mr {
+			let dstRow = c + r * ldc
+			let srcRow = tp + r * 4
+			var col: I64 = 0
+			for col < nr {
+				*(dstRow + col) = *(dstRow + col) + *(srcRow + col)
+				col += 1
+			}
+			r += 1
+		}
+	}
+}
+
+/// Cache-blocked `@NoGC` GEMM accumulating `C[m x n] += A[m x k] * B[k x n]` for `F64`.
+@NoGC
+unsafe fun GemmKernelF64Ptr(
+	a: *F64,
+	aRowS: I64,
+	aColS: I64,
+	b: *F64,
+	bRowS: I64,
+	bColS: I64,
+	c: *F64,
+	m: I64,
+	k: I64,
+	n: I64,
+	packA: *F64,
+	packB: *F64,
+) {
+	if m == 0 || n == 0 || k == 0 {
+		return
+	}
+	var jc: I64 = 0
+	for jc < n {
+		let nc = math.MinI64(TILE_N_F64, n - jc)
+		var pc: I64 = 0
+		for pc < k {
+			let kc = math.MinI64(TILE_K_F64, k - pc)
+			unsafe {
+				PackPanelBF64(b + pc * bRowS + jc * bColS, bRowS, bColS, kc, nc, packB)
+			}
+			var ic: I64 = 0
+			for ic < m {
+				let mc = math.MinI64(TILE_M_F64, m - ic)
+				unsafe {
+					PackPanelAF64(a + ic * aRowS + pc * aColS, aRowS, aColS, mc, kc, packA)
+				}
+				var jr: I64 = 0
+				var stripIdx: I64 = 0
+				for jr < nc {
+					let nr = math.MinI64(4, nc - jr)
+					let bp = packB + stripIdx * kc * 4
+					var ir: I64 = 0
+					var panelIdx: I64 = 0
+					for ir < mc {
+						let mr = math.MinI64(4, mc - ir)
+						let ap = packA + panelIdx * kc * 4
+						let cp = c + (ic + ir) * n + (jc + jr)
+						unsafe {
+							MicroKernel4x4F64(ap, bp, cp, n, kc, mr, nr)
+						}
+						ir += 4
+						panelIdx += 1
+					}
+					jr += 4
+					stripIdx += 1
+				}
+				ic += mc
+			}
+			pc += kc
+		}
+		jc += nc
+	}
+}
+
+/// Cache-blocked `@NoGC` GEMM for `I64` over raw pointers.
+@NoGC
+unsafe fun GemmKernelI64Ptr(
+	a: *I64,
+	aRowS: I64,
+	aColS: I64,
+	b: *I64,
+	bRowS: I64,
+	bColS: I64,
+	c: *I64,
+	m: I64,
+	k: I64,
+	n: I64,
+	packA: *I64,
+	packB: *I64,
+) {
+	if m == 0 || n == 0 || k == 0 {
+		return
+	}
+	var jc: I64 = 0
+	for jc < n {
+		let nc = math.MinI64(TILE_I64, n - jc)
+		var pc: I64 = 0
+		for pc < k {
+			let kc = math.MinI64(TILE_I64, k - pc)
+			var pb: I64 = 0
+			for pb < kc {
+				let bRow = b + (pc + pb) * bRowS + jc * bColS
+				let dstRow = packB + pb * nc
+				var jb: I64 = 0
+				for jb < nc {
+					unsafe {
+						*(dstRow + jb) = *(bRow + jb * bColS)
+					}
+					jb += 1
+				}
+				pb += 1
+			}
+			var ic: I64 = 0
+			for ic < m {
+				let mc = math.MinI64(TILE_I64, m - ic)
+				var ia: I64 = 0
+				for ia < mc {
+					let aRow = a + (ic + ia) * aRowS + pc * aColS
+					let dstRow = packA + ia * kc
+					var pa: I64 = 0
+					for pa < kc {
+						unsafe {
+							*(dstRow + pa) = *(aRow + pa * aColS)
+						}
+						pa += 1
+					}
+					ia += 1
+				}
+				var i: I64 = 0
+				for i < mc {
+					let aR = packA + i * kc
+					let cR = c + (ic + i) * n + jc
+					var p: I64 = 0
+					for p < kc {
+						unsafe {
+							let av = *(aR + p)
+							let bBase = packB + p * nc
+							var j: I64 = 0
+							for j < nc {
+								*(cR + j) = *(cR + j) + av * *(bBase + j)
+								j += 1
+							}
+						}
+						p += 1
+					}
+					i += 1
+				}
+				ic += mc
+			}
+			pc += kc
+		}
+		jc += nc
+	}
+}
+
+/// 4-way unrolled `F64x2` FMA dot product over contiguous raw pointers.
+@NoGC
+unsafe fun DotContigF64Ptr(a: *F64, b: *F64, n: I64) -> F64 {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var acc2 = simd.F64x2.Zero()
+	var acc3 = simd.F64x2.Zero()
+	var i: I64 = 0
+	for i + 8 <= n {
+		unsafe {
+			acc0 = simd.F64x2.Load(a + i).Fma(simd.F64x2.Load(b + i), acc0)
+			acc1 = simd.F64x2.Load(a + i + 2).Fma(simd.F64x2.Load(b + i + 2), acc1)
+			acc2 = simd.F64x2.Load(a + i + 4).Fma(simd.F64x2.Load(b + i + 4), acc2)
+			acc3 = simd.F64x2.Load(a + i + 6).Fma(simd.F64x2.Load(b + i + 6), acc3)
+		}
+		i += 8
+	}
+	for i + 2 <= n {
+		unsafe {
+			acc0 = simd.F64x2.Load(a + i).Fma(simd.F64x2.Load(b + i), acc0)
+		}
+		i += 2
+	}
+	var total = (acc0 + acc1 + (acc2 + acc3)).Sum()
+	for i < n {
+		unsafe {
+			total += *(a + i) * *(b + i)
+		}
+		i += 1
+	}
+	total
+}

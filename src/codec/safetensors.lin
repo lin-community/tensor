@@ -57,78 +57,183 @@ fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
 		((data[off + 7] as U64) << 56u64)
 }
 
-fun AppendTensorDataLE(buf: List[U8], t: core.Tensor) {
-	let c = t.Contiguous()
-	let n = c.NumEl()
-	match c.RawStorage() {
-		.F32(xs) => {
-			var i: I64 = 0
-			for i < n {
-				let bits = unsafe mem.BitCast[U32, F32](xs[i])
-				PushU32LE(buf, bits)
-				i += 1
+@When(BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .Wasm32 ||
+	BuildTarget.ARCH == .RiscV64 || BuildTarget.ARCH == .RiscV32 || BuildTarget.ARCH == .LoongArch64) {
+	fun AppendTensorDataLE(buf: List[U8], t: core.Tensor) {
+		let c = t.Contiguous()
+		let n = c.NumEl()
+		if n == 0 {
+			return
+		}
+		var dst = buf
+		match c.RawStorage() {
+			.F32(xs) => {
+				let byteLen = n * 4
+				let oldLen = dst.Len()
+				dst.Reserve(byteLen)
+				unsafe {
+					dst.SetLen(oldLen + byteLen)
+				}
+				fixed (dst, xs) {
+					unsafe {
+						mem.Copy(dst.AsPtr() + oldLen, xs.AsPtr() as *U8, byteLen)
+					}
+				}
+			}
+			.F64(xs) => {
+				let byteLen = n * 8
+				let oldLen = dst.Len()
+				dst.Reserve(byteLen)
+				unsafe {
+					dst.SetLen(oldLen + byteLen)
+				}
+				fixed (dst, xs) {
+					unsafe {
+						mem.Copy(dst.AsPtr() + oldLen, xs.AsPtr() as *U8, byteLen)
+					}
+				}
+			}
+			.I64(xs) => {
+				let byteLen = n * 8
+				let oldLen = dst.Len()
+				dst.Reserve(byteLen)
+				unsafe {
+					dst.SetLen(oldLen + byteLen)
+				}
+				fixed (dst, xs) {
+					unsafe {
+						mem.Copy(dst.AsPtr() + oldLen, xs.AsPtr() as *U8, byteLen)
+					}
+				}
+			}
+			.U8(xs) => {
+				dst.AppendSlice(xs.AsSlice())
 			}
 		}
-		.F64(xs) => {
-			var i: I64 = 0
-			for i < n {
-				let bits = unsafe mem.BitCast[U64, F64](xs[i])
-				PushU64LE(buf, bits)
-				i += 1
-			}
+	}
+
+	fun DecodeTensorStorageLE(raw: Slice[U8], dtype: core.DType, numel: I64) -> core.Storage {
+		if numel == 0 {
+			return core.Storage.Zeros(dtype, 0)
 		}
-		.I64(xs) => {
-			var i: I64 = 0
-			for i < n {
-				PushU64LE(buf, xs[i] as U64)
-				i += 1
+		match dtype {
+			.F32 => {
+				let xs = unsafe { core.AllocF32Uninit(numel) }
+				fixed (xs, raw) {
+					unsafe {
+						mem.Copy(xs.AsPtr() as *U8, raw.AsPtr(), numel * 4)
+					}
+				}
+				core.Storage.F32(xs)
 			}
-		}
-		.U8(xs) => {
-			if n > 0 {
-				buf.AppendSlice(xs.AsSlice())
+			.F64 => {
+				let xs = unsafe { core.AllocF64Uninit(numel) }
+				fixed (xs, raw) {
+					unsafe {
+						mem.Copy(xs.AsPtr() as *U8, raw.AsPtr(), numel * 8)
+					}
+				}
+				core.Storage.F64(xs)
+			}
+			.I64 => {
+				let xs = unsafe { core.AllocI64Uninit(numel) }
+				fixed (xs, raw) {
+					unsafe {
+						mem.Copy(xs.AsPtr() as *U8, raw.AsPtr(), numel * 8)
+					}
+				}
+				core.Storage.I64(xs)
+			}
+			.U8 => {
+				let xs = unsafe { core.AllocU8Uninit(numel) }
+				fixed (xs, raw) {
+					unsafe {
+						mem.Copy(xs.AsPtr(), raw.AsPtr(), numel)
+					}
+				}
+				core.Storage.U8(xs)
 			}
 		}
 	}
 }
 
-fun DecodeTensorStorageLE(raw: Slice[U8], dtype: core.DType, numel: I64) -> core.Storage {
-	match dtype {
-		.F32 => {
-			let xs = List[F32].WithCapacity(numel)
-			var i: I64 = 0
-			for i < numel {
-				let bits = ReadU32LE(raw, i * 4)
-				xs.Push(unsafe mem.BitCast[F32, U32](bits))
-				i += 1
-			}
-			core.Storage.F32(xs)
+@When(BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .Wasm32 &&
+	BuildTarget.ARCH != .RiscV64 && BuildTarget.ARCH != .RiscV32 && BuildTarget.ARCH != .LoongArch64) {
+	fun AppendTensorDataLE(buf: List[U8], t: core.Tensor) {
+		let c = t.Contiguous()
+		let n = c.NumEl()
+		if n == 0 {
+			return
 		}
-		.F64 => {
-			let xs = List[F64].WithCapacity(numel)
-			var i: I64 = 0
-			for i < numel {
-				let bits = ReadU64LE(raw, i * 8)
-				xs.Push(unsafe mem.BitCast[F64, U64](bits))
-				i += 1
+		match c.RawStorage() {
+			.F32(xs) => {
+				var i: I64 = 0
+				for i < n {
+					let bits = unsafe mem.BitCast[U32, F32](xs[i])
+					PushU32LE(buf, bits)
+					i += 1
+				}
 			}
-			core.Storage.F64(xs)
-		}
-		.I64 => {
-			let xs = List[I64].WithCapacity(numel)
-			var i: I64 = 0
-			for i < numel {
-				xs.Push(ReadU64LE(raw, i * 8) as I64)
-				i += 1
+			.F64(xs) => {
+				var i: I64 = 0
+				for i < n {
+					let bits = unsafe mem.BitCast[U64, F64](xs[i])
+					PushU64LE(buf, bits)
+					i += 1
+				}
 			}
-			core.Storage.I64(xs)
+			.I64(xs) => {
+				var i: I64 = 0
+				for i < n {
+					PushU64LE(buf, xs[i] as U64)
+					i += 1
+				}
+			}
+			.U8(xs) => {
+				buf.AppendSlice(xs.AsSlice())
+			}
 		}
-		.U8 => {
-			let xs = List[U8].WithCapacity(numel)
-			if numel > 0 {
+	}
+
+	fun DecodeTensorStorageLE(raw: Slice[U8], dtype: core.DType, numel: I64) -> core.Storage {
+		if numel == 0 {
+			return core.Storage.Zeros(dtype, 0)
+		}
+		match dtype {
+			.F32 => {
+				let xs = List[F32].WithCapacity(numel)
+				var i: I64 = 0
+				for i < numel {
+					let bits = ReadU32LE(raw, i * 4)
+					xs.Push(unsafe mem.BitCast[F32, U32](bits))
+					i += 1
+				}
+				core.Storage.F32(xs)
+			}
+			.F64 => {
+				let xs = List[F64].WithCapacity(numel)
+				var i: I64 = 0
+				for i < numel {
+					let bits = ReadU64LE(raw, i * 8)
+					xs.Push(unsafe mem.BitCast[F64, U64](bits))
+					i += 1
+				}
+				core.Storage.F64(xs)
+			}
+			.I64 => {
+				let xs = List[I64].WithCapacity(numel)
+				var i: I64 = 0
+				for i < numel {
+					xs.Push(ReadU64LE(raw, i * 8) as I64)
+					i += 1
+				}
+				core.Storage.I64(xs)
+			}
+			.U8 => {
+				let xs = List[U8].WithCapacity(numel)
 				xs.AppendSlice(raw[0..numel])
+				core.Storage.U8(xs)
 			}
-			core.Storage.U8(xs)
 		}
 	}
 }

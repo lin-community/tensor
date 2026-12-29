@@ -619,14 +619,39 @@ pub fun Var(t: core.Tensor, axis: I64, keepDims: Bool, unbiased: Bool) -> core.T
 pub fun SumAll(t: core.Tensor) -> F64 {
 	let c = t.Contiguous()
 	let n = c.NumEl()
-	let st = c.RawStorage()
-	var acc: F64 = 0.0
-	var i: I64 = 0
-	for i < n {
-		acc += st.GetAsF64(i)
-		i += 1
+	if n == 0 {
+		return 0.0
 	}
-	acc
+	let st = c.RawStorage()
+	match st {
+		.F32(xs) => {
+			var acc: F64 = 0.0
+			fixed (xs) {
+				unsafe {
+					acc = SumContigF32Ptr(xs.AsPtr(), n)
+				}
+			}
+			acc
+		}
+		.F64(xs) => {
+			var acc: F64 = 0.0
+			fixed (xs) {
+				unsafe {
+					acc = SumContigF64Ptr(xs.AsPtr(), n)
+				}
+			}
+			acc
+		}
+		_ => {
+			var acc: F64 = 0.0
+			var i: I64 = 0
+			for i < n {
+				acc += st.GetAsF64(i)
+				i += 1
+			}
+			acc
+		}
+	}
 }
 
 /// Global arithmetic mean over all elements as `F64`.

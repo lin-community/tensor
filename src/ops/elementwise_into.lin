@@ -1,0 +1,396 @@
+//! Zero-allocation `*Into` elementwise APIs and SIMD-accelerated scalar ops (`tensor.ops`).
+
+import core.math
+import tensor.core
+
+fun EvalBinaryInto(a: core.Tensor, b: core.Tensor, out: core.Tensor, op: BinaryOp) -> Unit ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != b.DType() || dtype != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "dtype mismatch in *Into binary op"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "*Into binary op requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(a.Shape(), b.Shape()) || !core.ShapesEqual(a.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "*Into binary op requires matching shapes"))
+	}
+	let n = out.NumEl()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let ac = a.Contiguous()
+	let bc = b.Contiguous()
+	let offA = ac.Offset()
+	let offB = bc.Offset()
+	let offO = out.Offset()
+	match ac.RawStorage() {
+		.F32(sa) => match bc.RawStorage() {
+			.F32(sb) => match out.RawStorage() {
+				.F32(dst) => {
+					fixed (sa, sb, dst) {
+						unsafe {
+							let pa = sa.AsPtr() + offA
+							let pb = sb.AsPtr() + offB
+							let pd = dst.AsPtr() + offO
+							match op {
+								.Add => AddF32Ptr(pa, pb, pd, n)
+								.Sub => SubF32Ptr(pa, pb, pd, n)
+								.Mul => MulF32Ptr(pa, pb, pd, n)
+								.Div => DivF32Ptr(pa, pb, pd, n)
+								.Pow => {
+									var i: I64 = 0
+									for i < n {
+										*(pd + i) = math.Pow(*(pa + i) as F64, *(pb + i) as F64) as F32
+										i += 1
+									}
+								}
+							}
+						}
+					}
+					.Ok(.())
+				}
+				_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(sa) => match bc.RawStorage() {
+			.F64(sb) => match out.RawStorage() {
+				.F64(dst) => {
+					fixed (sa, sb, dst) {
+						unsafe {
+							let pa = sa.AsPtr() + offA
+							let pb = sb.AsPtr() + offB
+							let pd = dst.AsPtr() + offO
+							match op {
+								.Add => AddF64Ptr(pa, pb, pd, n)
+								.Sub => SubF64Ptr(pa, pb, pd, n)
+								.Mul => MulF64Ptr(pa, pb, pd, n)
+								.Div => DivF64Ptr(pa, pb, pd, n)
+								.Pow => {
+									var i: I64 = 0
+									for i < n {
+										*(pd + i) = math.Pow(*(pa + i), *(pb + i))
+										i += 1
+									}
+								}
+							}
+						}
+					}
+					.Ok(.())
+				}
+				_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.I64(sa) => match bc.RawStorage() {
+			.I64(sb) => match out.RawStorage() {
+				.I64(dst) => {
+					var i: I64 = 0
+					for i < n {
+						dst[offO + i] = try ApplyBinaryI64(op, sa[offA + i], sb[offB + i])
+						i += 1
+					}
+					.Ok(.())
+				}
+				_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.U8(sa) => match bc.RawStorage() {
+			.U8(sb) => match out.RawStorage() {
+				.U8(dst) => {
+					var i: I64 = 0
+					for i < n {
+						dst[offO + i] = try ApplyBinaryU8(op, sa[offA + i], sb[offB + i])
+						i += 1
+					}
+					.Ok(.())
+				}
+				_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+	}
+}
+
+/// Zero-allocation elementwise addition `out = a + b` for matching shapes (supports in-place aliasing).
+pub fun AddInto(a: core.Tensor, b: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
+	EvalBinaryInto(a, b, out, .Add)
+}
+
+/// Zero-allocation elementwise subtraction `out = a - b` for matching shapes (supports in-place aliasing).
+pub fun SubInto(a: core.Tensor, b: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
+	EvalBinaryInto(a, b, out, .Sub)
+}
+
+/// Zero-allocation elementwise multiplication `out = a * b` for matching shapes (supports in-place aliasing).
+pub fun MulInto(a: core.Tensor, b: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
+	EvalBinaryInto(a, b, out, .Mul)
+}
+
+/// Zero-allocation elementwise division `out = a / b` for matching shapes (supports in-place aliasing).
+pub fun DivInto(a: core.Tensor, b: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
+	EvalBinaryInto(a, b, out, .Div)
+}
+
+/// Zero-allocation scalar addition `out = a + s` for contiguous float tensors (supports in-place aliasing).
+pub fun AddScalarInto(a: core.Tensor, s: F64, out: core.Tensor) -> Unit ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "AddScalarInto dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "AddScalarInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(a.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "AddScalarInto shape mismatch"))
+	}
+	let n = out.NumEl()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let ac = a.Contiguous()
+	let offA = ac.Offset()
+	let offO = out.Offset()
+	match ac.RawStorage() {
+		.F32(sa) => match out.RawStorage() {
+			.F32(dst) => {
+				fixed (sa, dst) {
+					unsafe {
+						AddScalarF32Ptr(sa.AsPtr() + offA, s as F32, dst.AsPtr() + offO, n)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(sa) => match out.RawStorage() {
+			.F64(dst) => {
+				fixed (sa, dst) {
+					unsafe {
+						AddScalarF64Ptr(sa.AsPtr() + offA, s, dst.AsPtr() + offO, n)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.I64(sa) => match out.RawStorage() {
+			.I64(dst) => {
+				let si = s as I64
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = sa[offA + i] + si
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.U8(sa) => match out.RawStorage() {
+			.U8(dst) => {
+				let su = s as U8
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = sa[offA + i] + su
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+	}
+}
+
+/// Zero-allocation scalar multiplication `out = a * s` for contiguous tensors (supports in-place aliasing).
+pub fun MulScalarInto(a: core.Tensor, s: F64, out: core.Tensor) -> Unit ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != out.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "MulScalarInto dtype mismatch"))
+	}
+	if !out.IsContiguous() {
+		return .Err(core.TensorError.New(.NonContiguous, "MulScalarInto requires C-contiguous output tensor"))
+	}
+	if !core.ShapesEqual(a.Shape(), out.Shape()) {
+		return .Err(core.TensorError.New(.ShapeMismatch, "MulScalarInto shape mismatch"))
+	}
+	let n = out.NumEl()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let ac = a.Contiguous()
+	let offA = ac.Offset()
+	let offO = out.Offset()
+	match ac.RawStorage() {
+		.F32(sa) => match out.RawStorage() {
+			.F32(dst) => {
+				fixed (sa, dst) {
+					unsafe {
+						MulScalarF32Ptr(sa.AsPtr() + offA, s as F32, dst.AsPtr() + offO, n)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.F64(sa) => match out.RawStorage() {
+			.F64(dst) => {
+				fixed (sa, dst) {
+					unsafe {
+						MulScalarF64Ptr(sa.AsPtr() + offA, s, dst.AsPtr() + offO, n)
+					}
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.I64(sa) => match out.RawStorage() {
+			.I64(dst) => {
+				let si = s as I64
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = sa[offA + i] * si
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+		.U8(sa) => match out.RawStorage() {
+			.U8(dst) => {
+				let su = s as U8
+				var i: I64 = 0
+				for i < n {
+					dst[offO + i] = sa[offA + i] * su
+					i += 1
+				}
+				.Ok(.())
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage dtype mismatch"))
+		}
+	}
+}
+
+/// Adds scalar `s` to every element of `a`.
+pub fun AddScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if (dtype == .F32 || dtype == .F64) && a.IsContiguous() {
+		let sh = a.Shape()
+		let n = a.NumEl()
+		let st = try core.DefaultStrides(sh)
+		if n == 0 {
+			return core.Tensor.FromParts(dtype, sh, st, 0, core.Storage.Zeros(dtype, 0))
+		}
+		let off = a.Offset()
+		let outStorage = match a.RawStorage() {
+			.F32(sa) => {
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				fixed (sa, dst) {
+					unsafe {
+						AddScalarF32Ptr(sa.AsPtr() + off, s as F32, dst.AsPtr(), n)
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(sa) => {
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				fixed (sa, dst) {
+					unsafe {
+						AddScalarF64Ptr(sa.AsPtr() + off, s, dst.AsPtr(), n)
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(dtype, 0)
+		}
+		return core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+	}
+	let scalar = try core.Tensor.Full([], s, dtype)
+	Add(a, scalar)
+}
+
+/// Subtracts scalar `s` from every element of `a`.
+pub fun SubScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if (dtype == .F32 || dtype == .F64) && a.IsContiguous() {
+		return AddScalar(a, -s)
+	}
+	let scalar = try core.Tensor.Full([], s, dtype)
+	Sub(a, scalar)
+}
+
+/// Multiplies every element of `a` by scalar `s`.
+pub fun MulScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if (dtype == .F32 || dtype == .F64) && a.IsContiguous() {
+		let sh = a.Shape()
+		let n = a.NumEl()
+		let st = try core.DefaultStrides(sh)
+		if n == 0 {
+			return core.Tensor.FromParts(dtype, sh, st, 0, core.Storage.Zeros(dtype, 0))
+		}
+		let off = a.Offset()
+		let outStorage = match a.RawStorage() {
+			.F32(sa) => {
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				fixed (sa, dst) {
+					unsafe {
+						MulScalarF32Ptr(sa.AsPtr() + off, s as F32, dst.AsPtr(), n)
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(sa) => {
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				fixed (sa, dst) {
+					unsafe {
+						MulScalarF64Ptr(sa.AsPtr() + off, s, dst.AsPtr(), n)
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(dtype, 0)
+		}
+		return core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+	}
+	let scalar = try core.Tensor.Full([], s, dtype)
+	Mul(a, scalar)
+}
+
+/// Divides every element of `a` by scalar `s`.
+pub fun DivScalar(a: core.Tensor, s: F64) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if (dtype == .F32 || dtype == .F64) && a.IsContiguous() {
+		let sh = a.Shape()
+		let n = a.NumEl()
+		let st = try core.DefaultStrides(sh)
+		if n == 0 {
+			return core.Tensor.FromParts(dtype, sh, st, 0, core.Storage.Zeros(dtype, 0))
+		}
+		let off = a.Offset()
+		let outStorage = match a.RawStorage() {
+			.F32(sa) => {
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				fixed (sa, dst) {
+					unsafe {
+						DivScalarF32Ptr(sa.AsPtr() + off, s as F32, dst.AsPtr(), n)
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(sa) => {
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				fixed (sa, dst) {
+					unsafe {
+						DivScalarF64Ptr(sa.AsPtr() + off, s, dst.AsPtr(), n)
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(dtype, 0)
+		}
+		return core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+	}
+	let scalar = try core.Tensor.Full([], s, dtype)
+	Div(a, scalar)
+}

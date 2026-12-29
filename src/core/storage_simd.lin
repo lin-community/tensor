@@ -1,0 +1,259 @@
+//! Zero-GC raw-pointer allocation and SIMD fill helpers for backing `Storage` buffers.
+
+import core.mem
+import core.simd
+
+@NoGC
+unsafe fun FillF32Ptr(dst: *F32, n: I64, val: F32) {
+	let v = simd.F32x4.Splat(val)
+	var i: I64 = 0
+	for i + 16 <= n {
+		unsafe {
+			v.Store(dst + i)
+			v.Store(dst + i + 4)
+			v.Store(dst + i + 8)
+			v.Store(dst + i + 12)
+		}
+		i += 16
+	}
+	for i + 4 <= n {
+		unsafe {
+			v.Store(dst + i)
+		}
+		i += 4
+	}
+	for i < n {
+		unsafe {
+			*(dst + i) = val
+		}
+		i += 1
+	}
+}
+
+@NoGC
+unsafe fun FillF64Ptr(dst: *F64, n: I64, val: F64) {
+	let v = simd.F64x2.Splat(val)
+	var i: I64 = 0
+	for i + 8 <= n {
+		unsafe {
+			v.Store(dst + i)
+			v.Store(dst + i + 2)
+			v.Store(dst + i + 4)
+			v.Store(dst + i + 6)
+		}
+		i += 8
+	}
+	for i + 2 <= n {
+		unsafe {
+			v.Store(dst + i)
+		}
+		i += 2
+	}
+	for i < n {
+		unsafe {
+			*(dst + i) = val
+		}
+		i += 1
+	}
+}
+
+@NoGC
+unsafe fun FillI64Ptr(dst: *I64, n: I64, val: I64) {
+	var i: I64 = 0
+	for i + 4 <= n {
+		unsafe {
+			*(dst + i) = val
+			*(dst + i + 1) = val
+			*(dst + i + 2) = val
+			*(dst + i + 3) = val
+		}
+		i += 4
+	}
+	for i < n {
+		unsafe {
+			*(dst + i) = val
+		}
+		i += 1
+	}
+}
+
+/// Allocates a `List[F32]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
+pub unsafe fun AllocF32Uninit(n: I64) -> List[F32] {
+	var xs = List[F32].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[F64]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
+pub unsafe fun AllocF64Uninit(n: I64) -> List[F64] {
+	var xs = List[F64].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[I64]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
+pub unsafe fun AllocI64Uninit(n: I64) -> List[I64] {
+	var xs = List[I64].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[U8]` of length `n` with uninitialized byte elements (caller must overwrite all `n` elements).
+pub unsafe fun AllocU8Uninit(n: I64) -> List[U8] {
+	var xs = List[U8].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+	}
+	xs
+}
+
+/// Allocates a zero-filled `List[F32]` of length `n` using fast bulk `core.mem.Zero`.
+pub fun AllocF32Zeros(n: I64) -> List[F32] {
+	var xs = List[F32].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				mem.Zero(xs.AsPtr() as *U8, n * 4)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a zero-filled `List[F64]` of length `n` using fast bulk `core.mem.Zero`.
+pub fun AllocF64Zeros(n: I64) -> List[F64] {
+	var xs = List[F64].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				mem.Zero(xs.AsPtr() as *U8, n * 8)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a zero-filled `List[I64]` of length `n` using fast bulk `core.mem.Zero`.
+pub fun AllocI64Zeros(n: I64) -> List[I64] {
+	var xs = List[I64].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				mem.Zero(xs.AsPtr() as *U8, n * 8)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a zero-filled `List[U8]` of length `n` using fast bulk `core.mem.Zero`.
+pub fun AllocU8Zeros(n: I64) -> List[U8] {
+	var xs = List[U8].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				mem.Zero(xs.AsPtr(), n)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[F32]` of length `n` filled with `val` using SIMD vector stores.
+pub fun AllocF32Filled(n: I64, val: F32) -> List[F32] {
+	if val == 0.0f32 {
+		return AllocF32Zeros(n)
+	}
+	var xs = List[F32].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				FillF32Ptr(xs.AsPtr(), n, val)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[F64]` of length `n` filled with `val` using SIMD vector stores.
+pub fun AllocF64Filled(n: I64, val: F64) -> List[F64] {
+	if val == 0.0 {
+		return AllocF64Zeros(n)
+	}
+	var xs = List[F64].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				FillF64Ptr(xs.AsPtr(), n, val)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[I64]` of length `n` filled with `val`.
+pub fun AllocI64Filled(n: I64, val: I64) -> List[I64] {
+	if val == 0 {
+		return AllocI64Zeros(n)
+	}
+	var xs = List[I64].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				FillI64Ptr(xs.AsPtr(), n, val)
+			}
+		}
+	}
+	xs
+}
+
+/// Allocates a `List[U8]` of length `n` filled with `val` using `core.mem.Set`.
+pub fun AllocU8Filled(n: I64, val: U8) -> List[U8] {
+	var xs = List[U8].WithCapacity(n)
+	if n > 0 {
+		unsafe {
+			xs.SetLen(n)
+		}
+		fixed (xs) {
+			unsafe {
+				mem.Set(xs.AsPtr(), val, n)
+			}
+		}
+	}
+	xs
+}
