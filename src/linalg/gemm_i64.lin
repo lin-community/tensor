@@ -1,0 +1,92 @@
+//! Zero-GC cache-blocked I64 GEMM kernel over raw pointers (`tensor.linalg`).
+@file:NoGC
+@file:Unsafe
+
+import core.math
+
+const TILE_I64: I64 = 64
+
+/// Cache-blocked `@NoGC` GEMM for `I64` over raw pointers.
+// SAFETY: Caller guarantees valid non-aliasing pinned `a[m x k]`, `b[k x n]`, zeroed `c[m x n]`, and `packA`/`packB` tile buffers.
+@NoGC
+unsafe fun GemmKernelI64Ptr(
+	a: *I64,
+	aRowS: I64,
+	aColS: I64,
+	b: *I64,
+	bRowS: I64,
+	bColS: I64,
+	c: *I64,
+	m: I64,
+	k: I64,
+	n: I64,
+	packA: *I64,
+	packB: *I64,
+) {
+	if m == 0 || n == 0 || k == 0 {
+		return
+	}
+	var jc: I64 = 0
+	for jc < n {
+		let nc = math.MinI64(TILE_I64, n - jc)
+		var pc: I64 = 0
+		for pc < k {
+			let kc = math.MinI64(TILE_I64, k - pc)
+			var pb: I64 = 0
+			for pb < kc {
+				let bRow = b + (pc + pb) * bRowS + jc * bColS
+				let dstRow = packB + pb * nc
+				var jb: I64 = 0
+				for jb < nc {
+					// SAFETY: `pc + pb < k` and `jc + jb < n` stay inside `b` and `packB[kc x nc]`.
+					unsafe {
+						*(dstRow + jb) = *(bRow + jb * bColS)
+					}
+					jb += 1
+				}
+				pb += 1
+			}
+			var ic: I64 = 0
+			for ic < m {
+				let mc = math.MinI64(TILE_I64, m - ic)
+				var ia: I64 = 0
+				for ia < mc {
+					let aRow = a + (ic + ia) * aRowS + pc * aColS
+					let dstRow = packA + ia * kc
+					var pa: I64 = 0
+					for pa < kc {
+						// SAFETY: `ic + ia < m` and `pc + pa < k` stay inside `a` and `packA[mc x kc]`.
+						unsafe {
+							*(dstRow + pa) = *(aRow + pa * aColS)
+						}
+						pa += 1
+					}
+					ia += 1
+				}
+				var i: I64 = 0
+				for i < mc {
+					let aR = packA + i * kc
+					let cR = c + (ic + i) * n + jc
+					var p: I64 = 0
+					for p < kc {
+						// SAFETY: `i < mc`, `p < kc`, `j < nc` stay inside `packA`, `packB`, and `c[m x n]`.
+						unsafe {
+							let av = *(aR + p)
+							let bBase = packB + p * nc
+							var j: I64 = 0
+							for j < nc {
+								*(cR + j) = *(cR + j) + av * *(bBase + j)
+								j += 1
+							}
+						}
+						p += 1
+					}
+					i += 1
+				}
+				ic += mc
+			}
+			pc += kc
+		}
+		jc += nc
+	}
+}

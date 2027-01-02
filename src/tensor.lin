@@ -5,7 +5,7 @@
 //! `tensor.linalg`, `tensor.nn`, and `tensor.codec` via Lin `0.22` `pub import`.
 
 /// Package version aligned with `lin.toml`.
-pub const VERSION: String = "0.2.1"
+pub const VERSION: String = "0.2.3"
 
 /// Returns the package version string.
 pub fun Version() -> String {

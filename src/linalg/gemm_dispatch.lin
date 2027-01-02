@@ -1,0 +1,348 @@
+//! GEMM planning, batch broadcast dispatch, and pinned kernel invocation (`tensor.linalg`).
+
+import core.math
+import tensor.core
+
+struct MatMulPlan {
+	dtype: core.DType
+	lhs: core.Tensor
+	rhs: core.Tensor
+	squeezeLeft: Bool
+	squeezeRight: Bool
+	m: I64
+	k: I64
+	n: I64
+	aRowS: I64
+	aColS: I64
+	bRowS: I64
+	bColS: I64
+	batchOut: core.Shape
+	bStrA: core.Strides
+	bStrB: core.Strides
+	batchCount: I64
+	outShape: core.Shape
+	finalShape: core.Shape
+	outNumel: I64
+}
+
+fun PrepareMatMul(a: core.Tensor, b: core.Tensor) -> MatMulPlan ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != b.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "MatMul dtype mismatch: " + dtype.Name() + " vs " + b.DType().Name()))
+	}
+	if dtype == .U8 {
+		return .Err(core.TensorError.New(.InvalidDType, "MatMul does not support U8 tensors"))
+	}
+	let rA = a.Rank()
+	let rB = b.Rank()
+	if rA == 0 || rB == 0 {
+		return .Err(core.TensorError.New(.InvalidShape, "MatMul does not accept 0-D scalar tensors"))
+	}
+	// Fast path for standard 2D @ 2D avoiding batch broadcast list allocations
+	if rA == 2 && rB == 2 {
+		let shA = a.Shape()
+		let shB = b.Shape()
+		let m = shA[0]
+		let kA = shA[1]
+		let kB = shB[0]
+		let n = shB[1]
+		if kA != kB {
+			return .Err(core.TensorError.New(
+				.ShapeMismatch,
+				"MatMul inner dimension mismatch: " + kA.ToString() + " vs " + kB.ToString(),
+			))
+		}
+		let stA = a.Strides()
+		let stB = b.Strides()
+		let outShape: List[I64] = [m, n]
+		let outNumel = try core.NumEl(outShape)
+		return .Ok(MatMulPlan{
+			dtype: dtype
+			lhs: a
+			rhs: b
+			squeezeLeft: false
+			squeezeRight: false
+			m: m
+			k: kA
+			n: n
+			aRowS: stA[0]
+			aColS: stA[1]
+			bRowS: stB[0]
+			bColS: stB[1]
+			batchOut: []
+			bStrA: []
+			bStrB: []
+			batchCount: 1
+			outShape: outShape
+			finalShape: outShape
+			outNumel: outNumel
+		})
+	}
+
+	var lhs = a
+	var rhs = b
+	var squeezeLeft = false
+	var squeezeRight = false
+	if rA == 1 {
+		lhs = try a.Unsqueeze(0)
+		squeezeLeft = true
+	}
+	if rB == 1 {
+		rhs = try b.Unsqueeze(1)
+		squeezeRight = true
+	}
+
+	let shA = lhs.Shape()
+	let stA = lhs.Strides()
+	let shB = rhs.Shape()
+	let stB = rhs.Strides()
+	let rankA = shA.Len()
+	let rankB = shB.Len()
+
+	let m = shA[rankA - 2]
+	let kA = shA[rankA - 1]
+	let kB = shB[rankB - 2]
+	let n = shB[rankB - 1]
+	if kA != kB {
+		return .Err(core.TensorError.New(
+			.ShapeMismatch,
+			"MatMul inner dimension mismatch: " + kA.ToString() + " vs " + kB.ToString(),
+		))
+	}
+
+	let batchShapeA = List[I64].WithCapacity(rankA - 2)
+	let batchStridesA = List[I64].WithCapacity(rankA - 2)
+	var i: I64 = 0
+	for i < rankA - 2 {
+		batchShapeA.Push(shA[i])
+		batchStridesA.Push(stA[i])
+		i += 1
+	}
+	let batchShapeB = List[I64].WithCapacity(rankB - 2)
+	let batchStridesB = List[I64].WithCapacity(rankB - 2)
+	i = 0
+	for i < rankB - 2 {
+		batchShapeB.Push(shB[i])
+		batchStridesB.Push(stB[i])
+		i += 1
+	}
+
+	let batchOut = try core.BroadcastShapes(batchShapeA, batchShapeB)
+	let bStrA = try core.BroadcastStrides(batchShapeA, batchStridesA, batchOut)
+	let bStrB = try core.BroadcastStrides(batchShapeB, batchStridesB, batchOut)
+	let batchCount = try core.NumEl(batchOut)
+
+	let outShape = core.CloneI64List(batchOut)
+	outShape.Push(m)
+	outShape.Push(n)
+	let outNumel = try core.NumEl(outShape)
+
+	let finalShape = core.CloneI64List(batchOut)
+	if !squeezeLeft {
+		finalShape.Push(m)
+	}
+	if !squeezeRight {
+		finalShape.Push(n)
+	}
+
+	.Ok(MatMulPlan{
+		dtype: dtype
+		lhs: lhs
+		rhs: rhs
+		squeezeLeft: squeezeLeft
+		squeezeRight: squeezeRight
+		m: m
+		k: kA
+		n: n
+		aRowS: stA[rankA - 2]
+		aColS: stA[rankA - 1]
+		bRowS: stB[rankB - 2]
+		bColS: stB[rankB - 1]
+		batchOut: batchOut
+		bStrA: bStrA
+		bStrB: bStrB
+		batchCount: batchCount
+		outShape: outShape
+		finalShape: finalShape
+		outNumel: outNumel
+	})
+}
+
+struct BatchOffsets {
+	curA: I64
+	curB: I64
+}
+
+fun StepBatchPair(
+	batchOut: core.Shape,
+	bStrA: core.Strides,
+	bStrB: core.Strides,
+	coords: List[I64],
+	curA: I64,
+	curB: I64,
+) -> BatchOffsets {
+	var a = curA
+	var b = curB
+	var axis = batchOut.Len() - 1
+	for axis >= 0 {
+		let next = coords[axis] + 1
+		if next < batchOut[axis] {
+			coords[axis] = next
+			a += bStrA[axis]
+			b += bStrB[axis]
+			break
+		}
+		a -= coords[axis] * bStrA[axis]
+		b -= coords[axis] * bStrB[axis]
+		coords[axis] = 0
+		axis -= 1
+	}
+	BatchOffsets{ curA: a; curB: b }
+}
+
+fun ExecuteMatMulIntoStorage(plan: MatMulPlan, outStorage: core.Storage, outBaseOff: I64) -> Unit ! core.TensorError {
+	if plan.batchCount == 0 || plan.m == 0 || plan.n == 0 || plan.k == 0 {
+		return .Ok(.())
+	}
+	let matStride = plan.m * plan.n
+	let bRank = plan.batchOut.Len()
+	let coords = List[I64].WithCapacity(bRank)
+	var r: I64 = 0
+	for r < bRank {
+		coords.Push(0)
+		r += 1
+	}
+	var curA = plan.lhs.Offset()
+	var curB = plan.rhs.Offset()
+
+	match plan.dtype {
+		.F64 => {
+			let sa = match plan.lhs.RawStorage() {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let dst = match outStorage {
+				.F64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal output storage mismatch"))
+			}
+			var bi: I64 = 0
+			for bi < plan.batchCount {
+				RunGemmF64(
+					sa,
+					curA,
+					plan.aRowS,
+					plan.aColS,
+					sb,
+					curB,
+					plan.bRowS,
+					plan.bColS,
+					dst,
+					outBaseOff + bi * matStride,
+					plan.m,
+					plan.k,
+					plan.n,
+				)
+				bi += 1
+				if bi < plan.batchCount {
+					let next = StepBatchPair(plan.batchOut, plan.bStrA, plan.bStrB, coords, curA, curB)
+					curA = next.curA
+					curB = next.curB
+				}
+			}
+			.Ok(.())
+		}
+		.F32 => {
+			let sa = match plan.lhs.RawStorage() {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let dst = match outStorage {
+				.F32(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal output storage mismatch"))
+			}
+			var bi: I64 = 0
+			for bi < plan.batchCount {
+				RunGemmF32(
+					sa,
+					curA,
+					plan.aRowS,
+					plan.aColS,
+					sb,
+					curB,
+					plan.bRowS,
+					plan.bColS,
+					dst,
+					outBaseOff + bi * matStride,
+					plan.m,
+					plan.k,
+					plan.n,
+				)
+				bi += 1
+				if bi < plan.batchCount {
+					let next = StepBatchPair(plan.batchOut, plan.bStrA, plan.bStrB, coords, curA, curB)
+					curA = next.curA
+					curB = next.curB
+				}
+			}
+			.Ok(.())
+		}
+		.I64 => {
+			let sa = match plan.lhs.RawStorage() {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let sb = match plan.rhs.RawStorage() {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+			}
+			let dst = match outStorage {
+				.I64(xs) => xs
+				_ => return .Err(core.TensorError.New(.InvalidDType, "internal output storage mismatch"))
+			}
+			// SAFETY: Tile dimensions are non-negative; `GemmKernelI64Ptr` fills `packA` before reading.
+			let packA = unsafe {
+				core.AllocI64Uninit(math.MinI64(TILE_I64, plan.m) * math.MinI64(TILE_I64, plan.k))
+			}
+			// SAFETY: Tile dimensions are non-negative; `GemmKernelI64Ptr` fills `packB` before reading.
+			let packB = unsafe {
+				core.AllocI64Uninit(math.MinI64(TILE_I64, plan.k) * math.MinI64(TILE_I64, plan.n))
+			}
+			var bi: I64 = 0
+			for bi < plan.batchCount {
+				RunGemmI64(
+					sa,
+					curA,
+					plan.aRowS,
+					plan.aColS,
+					sb,
+					curB,
+					plan.bRowS,
+					plan.bColS,
+					dst,
+					outBaseOff + bi * matStride,
+					plan.m,
+					plan.k,
+					plan.n,
+					packA,
+					packB,
+				)
+				bi += 1
+				if bi < plan.batchCount {
+					let next = StepBatchPair(plan.batchOut, plan.bStrA, plan.bStrB, coords, curA, curB)
+					curA = next.curA
+					curB = next.curB
+				}
+			}
+			.Ok(.())
+		}
+		.U8 => .Err(core.TensorError.New(.InvalidDType, "MatMul does not support U8 tensors"))
+	}
+}

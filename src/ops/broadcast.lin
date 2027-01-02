@@ -1,0 +1,207 @@
+//! Inner-axis SIMD broadcast dispatch helpers for binary elementwise ops (`tensor.ops`).
+
+import tensor.core
+
+// SAFETY: Caller guarantees pinned valid `pa[0..innerLen)` (when `saLast == 1`) or `pa[0]` (`saLast == 0`), `pb` similarly, and writable `pd[0..innerLen)`.
+@NoGC
+unsafe fun RunBroadcastRowF32(op: BinaryOp, pa: *F32, saLast: I64, pb: *F32, sbLast: I64, pd: *F32, innerLen: I64) {
+	if saLast == 1 && sbLast == 1 {
+		// SAFETY: Both inputs and output have `innerLen` contiguous elements starting at `pa`, `pb`, `pd`.
+		unsafe {
+			match op {
+				.Add => AddF32Ptr(pa, pb, pd, innerLen)
+				.Sub => SubF32Ptr(pa, pb, pd, innerLen)
+				.Mul => MulF32Ptr(pa, pb, pd, innerLen)
+				.Div => DivF32Ptr(pa, pb, pd, innerLen)
+				.Pow => {}
+			}
+		}
+	} else if saLast == 1 && sbLast == 0 {
+		// SAFETY: `pb` is valid for scalar read (`sbLast == 0`); `pa` and `pd` have `innerLen` contiguous elements.
+		unsafe {
+			let s = *pb
+			match op {
+				.Add => AddScalarF32Ptr(pa, s, pd, innerLen)
+				.Sub => AddScalarF32Ptr(pa, -s, pd, innerLen)
+				.Mul => MulScalarF32Ptr(pa, s, pd, innerLen)
+				.Div => DivScalarF32Ptr(pa, s, pd, innerLen)
+				.Pow => {}
+			}
+		}
+	} else {
+		// SAFETY: `pa` is valid for scalar read (`saLast == 0`); `pb` and `pd` have `innerLen` contiguous elements.
+		unsafe {
+			let s = *pa
+			match op {
+				.Add => AddScalarF32Ptr(pb, s, pd, innerLen)
+				.Sub => RSubScalarF32Ptr(s, pb, pd, innerLen)
+				.Mul => MulScalarF32Ptr(pb, s, pd, innerLen)
+				.Div => RDivScalarF32Ptr(s, pb, pd, innerLen)
+				.Pow => {}
+			}
+		}
+	}
+}
+
+// SAFETY: Caller guarantees pinned valid `pa[0..innerLen)` (when `saLast == 1`) or `pa[0]` (`saLast == 0`), `pb` similarly, and writable `pd[0..innerLen)`.
+@NoGC
+unsafe fun RunBroadcastRowF64(op: BinaryOp, pa: *F64, saLast: I64, pb: *F64, sbLast: I64, pd: *F64, innerLen: I64) {
+	if saLast == 1 && sbLast == 1 {
+		// SAFETY: Both inputs and output have `innerLen` contiguous elements starting at `pa`, `pb`, `pd`.
+		unsafe {
+			match op {
+				.Add => AddF64Ptr(pa, pb, pd, innerLen)
+				.Sub => SubF64Ptr(pa, pb, pd, innerLen)
+				.Mul => MulF64Ptr(pa, pb, pd, innerLen)
+				.Div => DivF64Ptr(pa, pb, pd, innerLen)
+				.Pow => {}
+			}
+		}
+	} else if saLast == 1 && sbLast == 0 {
+		// SAFETY: `pb` is valid for scalar read (`sbLast == 0`); `pa` and `pd` have `innerLen` contiguous elements.
+		unsafe {
+			let s = *pb
+			match op {
+				.Add => AddScalarF64Ptr(pa, s, pd, innerLen)
+				.Sub => AddScalarF64Ptr(pa, -s, pd, innerLen)
+				.Mul => MulScalarF64Ptr(pa, s, pd, innerLen)
+				.Div => DivScalarF64Ptr(pa, s, pd, innerLen)
+				.Pow => {}
+			}
+		}
+	} else {
+		// SAFETY: `pa` is valid for scalar read (`saLast == 0`); `pb` and `pd` have `innerLen` contiguous elements.
+		unsafe {
+			let s = *pa
+			match op {
+				.Add => AddScalarF64Ptr(pb, s, pd, innerLen)
+				.Sub => RSubScalarF64Ptr(s, pb, pd, innerLen)
+				.Mul => MulScalarF64Ptr(pb, s, pd, innerLen)
+				.Div => RDivScalarF64Ptr(s, pb, pd, innerLen)
+				.Pow => {}
+			}
+		}
+	}
+}
+
+fun EvalBinaryBroadcastSimd(
+	va: core.Tensor,
+	vb: core.Tensor,
+	outShape: core.Shape,
+	n: I64,
+	op: BinaryOp,
+) -> ?core.Storage {
+	let rank = outShape.Len()
+	if rank == 0 || op == .Pow {
+		return .None
+	}
+	let stA = va.Strides()
+	let stB = vb.Strides()
+	let saLast = stA[rank - 1]
+	let sbLast = stB[rank - 1]
+	let supported = (saLast == 1 && sbLast == 1) || (saLast == 1 && sbLast == 0) || (saLast == 0 && sbLast == 1)
+	if !supported {
+		return .None
+	}
+	let innerLen = outShape[rank - 1]
+	let outerCount = n / innerLen
+	let outerRank = rank - 1
+	let coords = List[I64].WithCapacity(outerRank)
+	var r: I64 = 0
+	for r < outerRank {
+		coords.Push(0)
+		r += 1
+	}
+
+	match va.RawStorage() {
+		.F32(sa) => match vb.RawStorage() {
+			.F32(sb) => {
+				// SAFETY: `n > 0`; all `outerCount * innerLen == n` slots are overwritten row-by-row below.
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				var curA = va.Offset()
+				var curB = vb.Offset()
+				fixed (sa, sb, dst) {
+					var oi: I64 = 0
+					for oi < outerCount {
+						// SAFETY: Buffers are pinned; validated broadcast strides keep `curA`, `curB` and `oi * innerLen` in-bounds.
+						unsafe {
+							RunBroadcastRowF32(
+								op,
+								sa.AsPtr() + curA,
+								saLast,
+								sb.AsPtr() + curB,
+								sbLast,
+								dst.AsPtr() + oi * innerLen,
+								innerLen,
+							)
+						}
+						oi += 1
+						if oi < outerCount {
+							var axis = outerRank - 1
+							for axis >= 0 {
+								let next = coords[axis] + 1
+								if next < outShape[axis] {
+									coords[axis] = next
+									curA += stA[axis]
+									curB += stB[axis]
+									break
+								}
+								curA -= coords[axis] * stA[axis]
+								curB -= coords[axis] * stB[axis]
+								coords[axis] = 0
+								axis -= 1
+							}
+						}
+					}
+				}
+				.Some(core.Storage.F32(dst))
+			}
+			_ => .None
+		}
+		.F64(sa) => match vb.RawStorage() {
+			.F64(sb) => {
+				// SAFETY: `n > 0`; all `outerCount * innerLen == n` slots are overwritten row-by-row below.
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				var curA = va.Offset()
+				var curB = vb.Offset()
+				fixed (sa, sb, dst) {
+					var oi: I64 = 0
+					for oi < outerCount {
+						// SAFETY: Buffers are pinned; validated broadcast strides keep `curA`, `curB` and `oi * innerLen` in-bounds.
+						unsafe {
+							RunBroadcastRowF64(
+								op,
+								sa.AsPtr() + curA,
+								saLast,
+								sb.AsPtr() + curB,
+								sbLast,
+								dst.AsPtr() + oi * innerLen,
+								innerLen,
+							)
+						}
+						oi += 1
+						if oi < outerCount {
+							var axis = outerRank - 1
+							for axis >= 0 {
+								let next = coords[axis] + 1
+								if next < outShape[axis] {
+									coords[axis] = next
+									curA += stA[axis]
+									curB += stB[axis]
+									break
+								}
+								curA -= coords[axis] * stA[axis]
+								curB -= coords[axis] * stB[axis]
+								coords[axis] = 0
+								axis -= 1
+							}
+						}
+					}
+				}
+				.Some(core.Storage.F64(dst))
+			}
+			_ => .None
+		}
+		_ => .None
+	}
+}

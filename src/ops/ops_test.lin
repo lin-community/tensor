@@ -152,3 +152,68 @@ fun TestAxisReductionsAndWelfordStability(t: ^testing.Test) {
 	AssertNear(t, t.AssertOk(MinAll(m)), 1.0, 1e-12)
 	t.Equal(t.AssertOk(ArgMaxAll(m)), 5)
 }
+
+@Test
+fun TestSimdExpBroadcastAndAxisReductionEdges(t: ^testing.Test) {
+	// Exp F32 & F64 across normal, negative, large/overflow, underflow, and NaN
+	let vals64: List[F64] = [-100.0, -87.5, -10.0, -1.0, 0.0, 0.5, 1.0, 2.5, 10.0, 87.5, 100.0]
+	let t64 = t.AssertOk(core.Tensor.FromF64(vals64, [vals64.Len()]))
+	let e64 = t.AssertOk(Exp(t64))
+	var i: I64 = 0
+	for i < vals64.Len() {
+		let got = t.AssertOk(e64.GetF64([i]))
+		let want = math.Exp(vals64[i])
+		let tol = math.Max(1e-14, math.Abs(want) * 1e-14)
+		AssertNear(t, got, want, tol)
+		i += 1
+	}
+
+	let vals32: List[F32] = [-100.0f32, -87.5f32, -5.0f32, 0.0f32, 1.0f32, 2.0f32, 10.0f32, 87.5f32]
+	let t32 = t.AssertOk(core.Tensor.FromF32(vals32, [vals32.Len()]))
+	let e32 = t.AssertOk(Exp(t32))
+	i = 0
+	for i < vals32.Len() {
+		let got = t.AssertOk(e32.GetF64([i]))
+		let want = math.Exp(vals32[i] as F64)
+		let tol = math.Max(1e-6, math.Abs(want) * 1e-5)
+		AssertNear(t, got, want, tol)
+		i += 1
+	}
+
+	// Row/col broadcast SIMD fast paths (Add/Sub/Mul/Div, both left & right scalar-broadcast)
+	let mat = t.AssertOk(t.AssertOk(core.Arange(1.0, 13.0, 1.0, .F32)).Reshape([3, 4]))
+	let row = t.AssertOk(core.Tensor.FromF32([10.0f32, 20.0f32, 30.0f32, 40.0f32], [1, 4]))
+	let col = t.AssertOk(core.Tensor.FromF32([2.0f32, 4.0f32, 8.0f32], [3, 1]))
+	let rAdd = t.AssertOk(Add(mat, row))
+	AssertNear(t, t.AssertOk(rAdd.GetF64([2, 3])), 52.0, 1e-5)
+	let cSub = t.AssertOk(Sub(col, mat))
+	AssertNear(t, t.AssertOk(cSub.GetF64([0, 0])), 1.0, 1e-5)
+	AssertNear(t, t.AssertOk(cSub.GetF64([2, 3])), -4.0, 1e-5)
+	let cDiv = t.AssertOk(Div(col, mat))
+	AssertNear(t, t.AssertOk(cDiv.GetF64([1, 3])), 0.5, 1e-5)
+
+	// 3-D axis-0 & axis-1 & axis-2 reductions (F32 & F64) including Sum/Mean/Max/Min/Var/ArgMax
+	let cube = t.AssertOk(t.AssertOk(core.Arange(1.0, 25.0, 1.0, .F32)).Reshape([2, 3, 4]))
+	let sumA0 = t.AssertOk(Sum(cube, 0, false))
+	t.Assert(core.ShapesEqual(sumA0.Shape(), [3, 4]))
+	AssertNear(t, t.AssertOk(sumA0.GetF64([0, 0])), 14.0, 1e-5)
+	AssertNear(t, t.AssertOk(sumA0.GetF64([2, 3])), 36.0, 1e-5)
+
+	let meanA1 = t.AssertOk(Mean(cube, 1, false))
+	t.Assert(core.ShapesEqual(meanA1.Shape(), [2, 4]))
+	AssertNear(t, t.AssertOk(meanA1.GetF64([0, 0])), 5.0, 1e-5)
+	AssertNear(t, t.AssertOk(meanA1.GetF64([1, 3])), 20.0, 1e-5)
+
+	let big32 = t.AssertOk(t.AssertOk(core.Arange(1.0, 71.0, 1.0, .F32)).Reshape([2, 35]))
+	let am32 = t.AssertOk(ArgMax(big32, -1, false))
+	t.Equal(t.AssertOk(am32.GetI64([0])), 34)
+	t.Equal(t.AssertOk(am32.GetI64([1])), 34)
+	let mx32 = t.AssertOk(Max(big32, -1, false))
+	AssertNear(t, t.AssertOk(mx32.GetF64([0])), 35.0, 1e-5)
+	AssertNear(t, t.AssertOk(mx32.GetF64([1])), 70.0, 1e-5)
+	let mn32 = t.AssertOk(Min(big32, -1, false))
+	AssertNear(t, t.AssertOk(mn32.GetF64([0])), 1.0, 1e-5)
+	AssertNear(t, t.AssertOk(mn32.GetF64([1])), 36.0, 1e-5)
+	let vAll = t.AssertOk(VarAll(big32, false))
+	t.Assert(vAll > 400.0 && vAll < 420.0)
+}

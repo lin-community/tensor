@@ -1,0 +1,247 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchMakeF32(rows: I64, cols: I64, seed: I64) -> Tensor {
+	let n = rows * cols
+	let xs = List[F32].WithCapacity(n)
+	var state = seed
+	var i: I64 = 0
+	for i < n {
+		state = state * 1103515245 + 12345 & 0x7FFFFFFF
+		let val = (((state % 2001) as F64 - 1000.0) / 500.0) as F32
+		xs.Push(val)
+		i += 1
+	}
+	match Tensor.FromF32(xs, [rows, cols]) {
+		.Ok(t) => t
+		.Err(_) => panic "BenchMakeF32 failed"
+	}
+}
+
+fun BenchMakeF64(rows: I64, cols: I64, seed: I64) -> Tensor {
+	let n = rows * cols
+	let xs = List[F64].WithCapacity(n)
+	var state = seed
+	var i: I64 = 0
+	for i < n {
+		state = state * 1103515245 + 12345 & 0x7FFFFFFF
+		let val = ((state % 2001) as F64 - 1000.0) / 500.0
+		xs.Push(val)
+		i += 1
+	}
+	match Tensor.FromF64(xs, [rows, cols]) {
+		.Ok(t) => t
+		.Err(_) => panic "BenchMakeF64 failed"
+	}
+}
+
+fun BenchMakePosF32(n: I64, seed: I64) -> Tensor {
+	let xs = List[F32].WithCapacity(n)
+	var state = seed
+	var i: I64 = 0
+	for i < n {
+		state = state * 1103515245 + 12345 & 0x7FFFFFFF
+		let val = ((state % 1000 + 1) as F64 / 250.0) as F32
+		xs.Push(val)
+		i += 1
+	}
+	match Tensor.FromF32(xs, [n]) {
+		.Ok(t) => t
+		.Err(_) => panic "BenchMakePosF32 failed"
+	}
+}
+
+fun BenchMakePosF64(n: I64, seed: I64) -> Tensor {
+	let xs = List[F64].WithCapacity(n)
+	var state = seed
+	var i: I64 = 0
+	for i < n {
+		state = state * 1103515245 + 12345 & 0x7FFFFFFF
+		let val = (state % 1000 + 1) as F64 / 250.0
+		xs.Push(val)
+		i += 1
+	}
+	match Tensor.FromF64(xs, [n]) {
+		.Ok(t) => t
+		.Err(_) => panic "BenchMakePosF64 failed"
+	}
+}
+
+fun MustTensor(res: Result[Tensor, TensorError]) -> Tensor {
+	match res {
+		.Ok(t) => t
+		.Err(e) => panic ("bench setup/op failed: " + e.message)
+	}
+}
+
+fun MustUnit(res: Result[Unit, TensorError]) {
+	match res {
+		.Ok(_) => {}
+		.Err(e) => panic ("bench into op failed: " + e.message)
+	}
+}
+
+@Bench
+fun BenchGemmF32_128(b: ^testing.Bench) {
+	let lhs = BenchMakeF32(128, 128, 17)
+	let rhs = BenchMakeF32(128, 128, 31)
+	let out = MustTensor(Zeros([128, 128], .F32))
+	b.SetBytes(128 * 128 * 4 * 3)
+	b.Iter { =>
+		MustUnit(MatMulInto(out, lhs, rhs))
+		b.Keep(out)
+	}
+}
+
+@Bench
+fun BenchGemmF64_128(b: ^testing.Bench) {
+	let lhs = BenchMakeF64(128, 128, 41)
+	let rhs = BenchMakeF64(128, 128, 59)
+	let out = MustTensor(Zeros([128, 128], .F64))
+	b.SetBytes(128 * 128 * 8 * 3)
+	b.Iter { =>
+		MustUnit(MatMulInto(out, lhs, rhs))
+		b.Keep(out)
+	}
+}
+
+@Bench
+fun BenchGemmF32_64_Alloc(b: ^testing.Bench) {
+	let lhs = BenchMakeF32(64, 64, 71)
+	let rhs = BenchMakeF32(64, 64, 83)
+	b.SetBytes(64 * 64 * 4 * 3)
+	b.Iter { => b.Keep(MustTensor(MatMul(lhs, rhs))) }
+}
+
+@Bench
+fun BenchGemmF64_64_Alloc(b: ^testing.Bench) {
+	let lhs = BenchMakeF64(64, 64, 97)
+	let rhs = BenchMakeF64(64, 64, 101)
+	b.SetBytes(64 * 64 * 8 * 3)
+	b.Iter { => b.Keep(MustTensor(MatMul(lhs, rhs))) }
+}
+
+@Bench
+fun BenchAddIntoF32_65536(b: ^testing.Bench) {
+	let a = BenchMakeF32(256, 256, 111)
+	let c = BenchMakeF32(256, 256, 127)
+	let out = MustTensor(Zeros([256, 256], .F32))
+	b.SetBytes(65536 * 4 * 3)
+	b.Iter { =>
+		MustUnit(AddInto(out, a, c))
+		b.Keep(out)
+	}
+}
+
+@Bench
+fun BenchMulIntoF64_65536(b: ^testing.Bench) {
+	let a = BenchMakeF64(256, 256, 131)
+	let c = BenchMakeF64(256, 256, 137)
+	let out = MustTensor(Zeros([256, 256], .F64))
+	b.SetBytes(65536 * 8 * 3)
+	b.Iter { =>
+		MustUnit(MulInto(out, a, c))
+		b.Keep(out)
+	}
+}
+
+@Bench
+fun BenchAddAllocF32_65536(b: ^testing.Bench) {
+	let a = BenchMakeF32(256, 256, 149)
+	let c = BenchMakeF32(256, 256, 151)
+	b.SetBytes(65536 * 4 * 3)
+	b.Iter { => b.Keep(MustTensor(Add(a, c))) }
+}
+
+@Bench
+fun BenchAddBroadcastF32_256x256(b: ^testing.Bench) {
+	let a = BenchMakeF32(256, 256, 157)
+	let row = BenchMakeF32(1, 256, 163)
+	b.SetBytes(65536 * 4 * 2)
+	b.Iter { => b.Keep(MustTensor(Add(a, row))) }
+}
+
+@Bench
+fun BenchNegF32_65536(b: ^testing.Bench) {
+	let x = BenchMakePosF32(65536, 173)
+	b.SetBytes(65536 * 4 * 2)
+	b.Iter { => b.Keep(MustTensor(Neg(x))) }
+}
+
+@Bench
+fun BenchSqrtF32_65536(b: ^testing.Bench) {
+	let x = BenchMakePosF32(65536, 179)
+	b.SetBytes(65536 * 4 * 2)
+	b.Iter { => b.Keep(MustTensor(Sqrt(x))) }
+}
+
+@Bench
+fun BenchExpF32_16384(b: ^testing.Bench) {
+	let x = BenchMakePosF32(16384, 181)
+	b.SetBytes(16384 * 4 * 2)
+	b.Iter { => b.Keep(MustTensor(Exp(x))) }
+}
+
+@Bench
+fun BenchExpF64_16384(b: ^testing.Bench) {
+	let x = BenchMakePosF64(16384, 191)
+	b.SetBytes(16384 * 8 * 2)
+	b.Iter { => b.Keep(MustTensor(Exp(x))) }
+}
+
+@Bench
+fun BenchSumAllF32_65536(b: ^testing.Bench) {
+	let x = BenchMakeF32(256, 256, 193)
+	b.SetBytes(65536 * 4)
+	b.Iter { => b.Keep(SumAll(x)) }
+}
+
+@Bench
+fun BenchSumAllF64_65536(b: ^testing.Bench) {
+	let x = BenchMakeF64(256, 256, 197)
+	b.SetBytes(65536 * 8)
+	b.Iter { => b.Keep(SumAll(x)) }
+}
+
+@Bench
+fun BenchSumAxisLastF32_256x256(b: ^testing.Bench) {
+	let x = BenchMakeF32(256, 256, 199)
+	b.SetBytes(65536 * 4)
+	b.Iter { => b.Keep(MustTensor(Sum(x, -1, false))) }
+}
+
+@Bench
+fun BenchSumAxis0F32_256x256(b: ^testing.Bench) {
+	let x = BenchMakeF32(256, 256, 211)
+	b.SetBytes(65536 * 4)
+	b.Iter { => b.Keep(MustTensor(Sum(x, 0, false))) }
+}
+
+@Bench
+fun BenchMeanAxisLastF64_256x256(b: ^testing.Bench) {
+	let x = BenchMakeF64(256, 256, 223)
+	b.SetBytes(65536 * 8)
+	b.Iter { => b.Keep(MustTensor(Mean(x, -1, false))) }
+}
+
+@Bench
+fun BenchMaxAxisLastF32_256x256(b: ^testing.Bench) {
+	let x = BenchMakeF32(256, 256, 227)
+	b.SetBytes(65536 * 4)
+	b.Iter { => b.Keep(MustTensor(Max(x, -1, false))) }
+}
+
+@Bench
+fun BenchVarAxisLastF64_256x256(b: ^testing.Bench) {
+	let x = BenchMakeF64(256, 256, 229)
+	b.SetBytes(65536 * 8)
+	b.Iter { => b.Keep(MustTensor(Var(x, -1, false, false))) }
+}
+
+@Bench
+fun BenchArgMaxAxisLastF32_256x256(b: ^testing.Bench) {
+	let x = BenchMakeF32(256, 256, 233)
+	b.SetBytes(65536 * 4)
+	b.Iter { => b.Keep(MustTensor(ArgMax(x, -1, false))) }
+}

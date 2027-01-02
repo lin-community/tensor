@@ -1,6 +1,5 @@
-//! Axis-aware and global reduction operations (`Sum`, `Mean`, `Max`, `Min`, `ArgMax`, `Var`).
+//! Axis-aware reduction planning and `Sum`/`Mean` reductions (`tensor.ops`).
 
-import core.math
 import tensor.core
 
 struct ReducePlan {
@@ -11,6 +10,9 @@ struct ReducePlan {
 	outerStrides: core.Strides
 	outShape: core.Shape
 	outNumel: I64
+	outerProd: I64
+	innerProd: I64
+	isContig: Bool
 }
 
 fun BuildReducePlan(t: core.Tensor, axis: I64, keepDims: Bool) -> ReducePlan ! core.TensorError {
@@ -21,6 +23,8 @@ fun BuildReducePlan(t: core.Tensor, axis: I64, keepDims: Bool) -> ReducePlan ! c
 	let outerShape: List[I64] = []
 	let outerStrides: List[I64] = []
 	let outShape: List[I64] = []
+	var outerProd: I64 = 1
+	var innerProd: I64 = 1
 	var i: I64 = 0
 	for i < rank {
 		if i == a {
@@ -31,6 +35,11 @@ fun BuildReducePlan(t: core.Tensor, axis: I64, keepDims: Bool) -> ReducePlan ! c
 			outerShape.Push(sh[i])
 			outerStrides.Push(st[i])
 			outShape.Push(sh[i])
+			if i < a {
+				outerProd *= sh[i]
+			} else {
+				innerProd *= sh[i]
+			}
 		}
 		i += 1
 	}
@@ -43,6 +52,9 @@ fun BuildReducePlan(t: core.Tensor, axis: I64, keepDims: Bool) -> ReducePlan ! c
 		outerStrides: outerStrides
 		outShape: outShape
 		outNumel: outNumel
+		outerProd: outerProd
+		innerProd: innerProd
+		isContig: t.IsContiguous()
 	})
 }
 
@@ -54,6 +66,119 @@ fun ZeroCoords(rank: I64) -> List[I64] {
 		i += 1
 	}
 	coords
+}
+
+fun SumOrMeanFloatAxis(t: core.Tensor, plan: ReducePlan, scale: F64) -> ?core.Storage {
+	let aLen = plan.axisLen
+	let aStr = plan.axisStride
+	let off = t.Offset()
+	match t.RawStorage() {
+		.F32(xs) => {
+			if plan.isContig && plan.innerProd == 1 {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are written in the loop below.
+				let dst = unsafe { core.AllocF32Uninit(plan.outNumel) }
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						// SAFETY: Buffers are pinned; contiguous layout with `innerProd == 1` guarantees `xs[off + oi*aLen .. +aLen)` is in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = (SumContigF32Ptr(xs.AsPtr() + off + oi * aLen, aLen) * scale) as F32
+						}
+						oi += 1
+					}
+				}
+				return .Some(core.Storage.F32(dst))
+			}
+			if plan.isContig && plan.innerProd > 1 {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outerProd * plan.innerProd == plan.outNumel` slots are written below.
+				let dst = unsafe { core.AllocF32Uninit(plan.outNumel) }
+				fixed (xs, dst) {
+					// SAFETY: Buffers are pinned; contiguous layout guarantees `xs[off..off + outerProd*aLen*innerProd)` and `dst[0..outNumel)` are in-bounds.
+					unsafe {
+						SumAxisInnerF32Ptr(xs.AsPtr() + off, dst.AsPtr(), plan.outerProd, aLen, plan.innerProd, scale)
+					}
+				}
+				return .Some(core.Storage.F32(dst))
+			}
+			if aStr == 1 {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are written in the loop below.
+				let dst = unsafe { core.AllocF32Uninit(plan.outNumel) }
+				let coords = ZeroCoords(plan.outerShape.Len())
+				var baseOff = off
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						// SAFETY: Buffers are pinned; `aStr == 1` and validated view bounds keep `xs[baseOff..baseOff+aLen)` in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = (SumContigF32Ptr(xs.AsPtr() + baseOff, aLen) * scale) as F32
+						}
+						oi += 1
+						if oi < plan.outNumel {
+							match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+								.Some(nextOff) => baseOff = nextOff
+								.None => break
+							}
+						}
+					}
+				}
+				return .Some(core.Storage.F32(dst))
+			}
+			.None
+		}
+		.F64(xs) => {
+			if plan.isContig && plan.innerProd == 1 {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are written in the loop below.
+				let dst = unsafe { core.AllocF64Uninit(plan.outNumel) }
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						// SAFETY: Buffers are pinned; contiguous layout with `innerProd == 1` guarantees `xs[off + oi*aLen .. +aLen)` is in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = SumContigF64Ptr(xs.AsPtr() + off + oi * aLen, aLen) * scale
+						}
+						oi += 1
+					}
+				}
+				return .Some(core.Storage.F64(dst))
+			}
+			if plan.isContig && plan.innerProd > 1 {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outerProd * plan.innerProd == plan.outNumel` slots are written below.
+				let dst = unsafe { core.AllocF64Uninit(plan.outNumel) }
+				fixed (xs, dst) {
+					// SAFETY: Buffers are pinned; contiguous layout guarantees `xs[off..off + outerProd*aLen*innerProd)` and `dst[0..outNumel)` are in-bounds.
+					unsafe {
+						SumAxisInnerF64Ptr(xs.AsPtr() + off, dst.AsPtr(), plan.outerProd, aLen, plan.innerProd, scale)
+					}
+				}
+				return .Some(core.Storage.F64(dst))
+			}
+			if aStr == 1 {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are written in the loop below.
+				let dst = unsafe { core.AllocF64Uninit(plan.outNumel) }
+				let coords = ZeroCoords(plan.outerShape.Len())
+				var baseOff = off
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						// SAFETY: Buffers are pinned; `aStr == 1` and validated view bounds keep `xs[baseOff..baseOff+aLen)` in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = SumContigF64Ptr(xs.AsPtr() + baseOff, aLen) * scale
+						}
+						oi += 1
+						if oi < plan.outNumel {
+							match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+								.Some(nextOff) => baseOff = nextOff
+								.None => break
+							}
+						}
+					}
+				}
+				return .Some(core.Storage.F64(dst))
+			}
+			.None
+		}
+		_ => .None
+	}
 }
 
 /// Axis-aware sum reduction with optional `keepDims`.
@@ -70,6 +195,10 @@ pub fun Sum(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.Ten
 	}
 	if plan.outNumel == 0 {
 		return core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, core.Storage.Zeros(outDType, 0))
+	}
+	match SumOrMeanFloatAxis(t, plan, 1.0) {
+		.Some(st) => return core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, st)
+		.None => {}
 	}
 	let coords = ZeroCoords(plan.outerShape.Len())
 	var baseOff = t.Offset()
@@ -168,11 +297,15 @@ pub fun Mean(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.Te
 	if plan.outNumel == 0 {
 		return core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, core.Storage.Zeros(outDType, 0))
 	}
+	let invN = 1.0 / plan.axisLen as F64
+	match SumOrMeanFloatAxis(t, plan, invN) {
+		.Some(st) => return core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, st)
+		.None => {}
+	}
 	let coords = ZeroCoords(plan.outerShape.Len())
 	var baseOff = t.Offset()
 	let aLen = plan.axisLen
 	let aStr = plan.axisStride
-	let invN = 1.0 / aLen as F64
 	let storage = t.RawStorage()
 
 	let outStorage = match outDType {
@@ -220,532 +353,4 @@ pub fun Mean(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.Te
 		}
 	}
 	core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, outStorage)
-}
-
-/// Axis-aware maximum reduction with optional `keepDims` (preserves input `DType`).
-pub fun Max(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.TensorError {
-	let plan = try BuildReducePlan(t, axis, keepDims)
-	if plan.axisLen == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute Max over empty axis"))
-	}
-	let dtype = t.DType()
-	let outStrides = try core.DefaultStrides(plan.outShape)
-	if plan.outNumel == 0 {
-		return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.Zeros(dtype, 0))
-	}
-	let coords = ZeroCoords(plan.outerShape.Len())
-	var baseOff = t.Offset()
-	let aLen = plan.axisLen
-	let aStr = plan.axisStride
-	let storage = t.RawStorage()
-
-	let outStorage = match storage {
-		.F32(xs) => {
-			let dst = List[F32].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if math.IsNaN(v as F64) || v > best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.F32(dst)
-		}
-		.F64(xs) => {
-			let dst = List[F64].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if math.IsNaN(v) || v > best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.F64(dst)
-		}
-		.I64(xs) => {
-			let dst = List[I64].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if v > best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.I64(dst)
-		}
-		.U8(xs) => {
-			let dst = List[U8].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if v > best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.U8(dst)
-		}
-	}
-	core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, outStorage)
-}
-
-/// Axis-aware minimum reduction with optional `keepDims` (preserves input `DType`).
-pub fun Min(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.TensorError {
-	let plan = try BuildReducePlan(t, axis, keepDims)
-	if plan.axisLen == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute Min over empty axis"))
-	}
-	let dtype = t.DType()
-	let outStrides = try core.DefaultStrides(plan.outShape)
-	if plan.outNumel == 0 {
-		return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.Zeros(dtype, 0))
-	}
-	let coords = ZeroCoords(plan.outerShape.Len())
-	var baseOff = t.Offset()
-	let aLen = plan.axisLen
-	let aStr = plan.axisStride
-	let storage = t.RawStorage()
-
-	let outStorage = match storage {
-		.F32(xs) => {
-			let dst = List[F32].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if math.IsNaN(v as F64) || v < best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.F32(dst)
-		}
-		.F64(xs) => {
-			let dst = List[F64].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if math.IsNaN(v) || v < best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.F64(dst)
-		}
-		.I64(xs) => {
-			let dst = List[I64].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if v < best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.I64(dst)
-		}
-		.U8(xs) => {
-			let dst = List[U8].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if v < best {
-						best = v
-					}
-					k += 1
-				}
-				dst.Push(best)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.U8(dst)
-		}
-	}
-	core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, outStorage)
-}
-
-/// Axis-aware argmax reduction returning an `I64` tensor of first maximizing indices.
-pub fun ArgMax(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.TensorError {
-	let plan = try BuildReducePlan(t, axis, keepDims)
-	if plan.axisLen == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute ArgMax over empty axis"))
-	}
-	let outStrides = try core.DefaultStrides(plan.outShape)
-	if plan.outNumel == 0 {
-		return core.Tensor.FromParts(.I64, plan.outShape, outStrides, 0, core.Storage.Zeros(.I64, 0))
-	}
-	let coords = ZeroCoords(plan.outerShape.Len())
-	var baseOff = t.Offset()
-	let aLen = plan.axisLen
-	let aStr = plan.axisStride
-	let storage = t.RawStorage()
-	let dst = List[I64].WithCapacity(plan.outNumel)
-
-	var outIdx: I64 = 0
-	for outIdx < plan.outNumel {
-		var bestIdx: I64 = 0
-		match storage {
-			.I64(xs) => {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if v > best {
-						best = v
-						bestIdx = k
-					}
-					k += 1
-				}
-			}
-			.U8(xs) => {
-				var best = xs[baseOff]
-				var k: I64 = 1
-				for k < aLen {
-					let v = xs[baseOff + k * aStr]
-					if v > best {
-						best = v
-						bestIdx = k
-					}
-					k += 1
-				}
-			}
-			_ => {
-				var best = storage.GetAsF64(baseOff)
-				var k: I64 = 1
-				for k < aLen {
-					let v = storage.GetAsF64(baseOff + k * aStr)
-					if v > best {
-						best = v
-						bestIdx = k
-					}
-					k += 1
-				}
-			}
-		}
-		dst.Push(bestIdx)
-		outIdx += 1
-		if outIdx < plan.outNumel {
-			match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-				.Some(nextOff) => baseOff = nextOff
-				.None => break
-			}
-		}
-	}
-	core.Tensor.FromParts(.I64, plan.outShape, outStrides, 0, core.Storage.I64(dst))
-}
-
-/// Axis-aware variance reduction using Welford's numerically stable online algorithm.
-/// When `unbiased == true`, divides by `N - 1` (Bessel's correction); otherwise divides by `N`.
-pub fun Var(t: core.Tensor, axis: I64, keepDims: Bool, unbiased: Bool) -> core.Tensor ! core.TensorError {
-	let plan = try BuildReducePlan(t, axis, keepDims)
-	if plan.axisLen == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute Var over empty axis"))
-	}
-	if unbiased && plan.axisLen <= 1 {
-		return .Err(core.TensorError.New(.NumericError, "unbiased Var requires axis length >= 2"))
-	}
-	let outStrides = try core.DefaultStrides(plan.outShape)
-	let outDType = if t.DType() == .F32 {
-		core.DType.F32
-	} else {
-		core.DType.F64
-	}
-	if plan.outNumel == 0 {
-		return core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, core.Storage.Zeros(outDType, 0))
-	}
-	let coords = ZeroCoords(plan.outerShape.Len())
-	var baseOff = t.Offset()
-	let aLen = plan.axisLen
-	let aStr = plan.axisStride
-	let denom = if unbiased {
-		(aLen - 1) as F64
-	} else {
-		aLen as F64
-	}
-	let storage = t.RawStorage()
-
-	let outStorage = match outDType {
-		.F32 => {
-			let dst = List[F32].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var mean: F64 = 0.0
-				var m2: F64 = 0.0
-				var k: I64 = 0
-				for k < aLen {
-					let x = storage.GetAsF64(baseOff + k * aStr)
-					let delta = x - mean
-					mean += delta / (k + 1) as F64
-					let delta2 = x - mean
-					m2 += delta * delta2
-					k += 1
-				}
-				dst.Push((m2 / denom) as F32)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.F32(dst)
-		}
-		_ => {
-			let dst = List[F64].WithCapacity(plan.outNumel)
-			var outIdx: I64 = 0
-			for outIdx < plan.outNumel {
-				var mean: F64 = 0.0
-				var m2: F64 = 0.0
-				var k: I64 = 0
-				for k < aLen {
-					let x = storage.GetAsF64(baseOff + k * aStr)
-					let delta = x - mean
-					mean += delta / (k + 1) as F64
-					let delta2 = x - mean
-					m2 += delta * delta2
-					k += 1
-				}
-				dst.Push(m2 / denom)
-				outIdx += 1
-				if outIdx < plan.outNumel {
-					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
-						.Some(nextOff) => baseOff = nextOff
-						.None => break
-					}
-				}
-			}
-			core.Storage.F64(dst)
-		}
-	}
-	core.Tensor.FromParts(outDType, plan.outShape, outStrides, 0, outStorage)
-}
-
-/// Global sum over all elements as `F64`.
-pub fun SumAll(t: core.Tensor) -> F64 {
-	let c = t.Contiguous()
-	let n = c.NumEl()
-	if n == 0 {
-		return 0.0
-	}
-	let st = c.RawStorage()
-	match st {
-		.F32(xs) => {
-			var acc: F64 = 0.0
-			fixed (xs) {
-				unsafe {
-					acc = SumContigF32Ptr(xs.AsPtr(), n)
-				}
-			}
-			acc
-		}
-		.F64(xs) => {
-			var acc: F64 = 0.0
-			fixed (xs) {
-				unsafe {
-					acc = SumContigF64Ptr(xs.AsPtr(), n)
-				}
-			}
-			acc
-		}
-		_ => {
-			var acc: F64 = 0.0
-			var i: I64 = 0
-			for i < n {
-				acc += st.GetAsF64(i)
-				i += 1
-			}
-			acc
-		}
-	}
-}
-
-/// Global arithmetic mean over all elements as `F64`.
-pub fun MeanAll(t: core.Tensor) -> F64 ! core.TensorError {
-	let n = t.NumEl()
-	if n == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute MeanAll on empty tensor"))
-	}
-	.Ok(SumAll(t) / n as F64)
-}
-
-/// Global maximum over all elements as `F64`.
-pub fun MaxAll(t: core.Tensor) -> F64 ! core.TensorError {
-	let c = t.Contiguous()
-	let n = c.NumEl()
-	if n == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute MaxAll on empty tensor"))
-	}
-	let st = c.RawStorage()
-	var best = st.GetAsF64(0)
-	var i: I64 = 1
-	for i < n {
-		let v = st.GetAsF64(i)
-		if math.IsNaN(v) || v > best {
-			best = v
-		}
-		i += 1
-	}
-	.Ok(best)
-}
-
-/// Global minimum over all elements as `F64`.
-pub fun MinAll(t: core.Tensor) -> F64 ! core.TensorError {
-	let c = t.Contiguous()
-	let n = c.NumEl()
-	if n == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute MinAll on empty tensor"))
-	}
-	let st = c.RawStorage()
-	var best = st.GetAsF64(0)
-	var i: I64 = 1
-	for i < n {
-		let v = st.GetAsF64(i)
-		if math.IsNaN(v) || v < best {
-			best = v
-		}
-		i += 1
-	}
-	.Ok(best)
-}
-
-/// Global argmax (flat C-order index) over all elements.
-pub fun ArgMaxAll(t: core.Tensor) -> I64 ! core.TensorError {
-	let c = t.Contiguous()
-	let n = c.NumEl()
-	if n == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute ArgMaxAll on empty tensor"))
-	}
-	let st = c.RawStorage()
-	var bestIdx: I64 = 0
-	var best = st.GetAsF64(0)
-	var i: I64 = 1
-	for i < n {
-		let v = st.GetAsF64(i)
-		if v > best {
-			best = v
-			bestIdx = i
-		}
-		i += 1
-	}
-	.Ok(bestIdx)
-}
-
-/// Global variance over all elements using Welford's algorithm.
-pub fun VarAll(t: core.Tensor, unbiased: Bool) -> F64 ! core.TensorError {
-	let c = t.Contiguous()
-	let n = c.NumEl()
-	if n == 0 {
-		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute VarAll on empty tensor"))
-	}
-	if unbiased && n <= 1 {
-		return .Err(core.TensorError.New(.NumericError, "unbiased VarAll requires at least 2 elements"))
-	}
-	let st = c.RawStorage()
-	var mean: F64 = 0.0
-	var m2: F64 = 0.0
-	var i: I64 = 0
-	for i < n {
-		let x = st.GetAsF64(i)
-		let delta = x - mean
-		mean += delta / (i + 1) as F64
-		m2 += delta * (x - mean)
-		i += 1
-	}
-	let denom = if unbiased { (n - 1) as F64 } else { n as F64 }
-	.Ok(m2 / denom)
 }

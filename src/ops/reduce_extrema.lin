@@ -1,0 +1,366 @@
+//! Axis-aware extrema reductions (`Max`, `Min`) (`tensor.ops`).
+
+import core.math
+import tensor.core
+
+/// Axis-aware maximum reduction with optional `keepDims` (preserves input `DType`).
+pub fun Max(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.TensorError {
+	let plan = try BuildReducePlan(t, axis, keepDims)
+	if plan.axisLen == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute Max over empty axis"))
+	}
+	let dtype = t.DType()
+	let outStrides = try core.DefaultStrides(plan.outShape)
+	if plan.outNumel == 0 {
+		return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.Zeros(dtype, 0))
+	}
+	let aLen = plan.axisLen
+	let aStr = plan.axisStride
+	let off = t.Offset()
+	let storage = t.RawStorage()
+
+	if aStr == 1 {
+		match storage {
+			.F32(xs) => {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are initialized below.
+				let dst = unsafe { core.AllocF32Uninit(plan.outNumel) }
+				let coords = ZeroCoords(plan.outerShape.Len())
+				var baseOff = off
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						let rowOff = if plan.isContig && plan.innerProd == 1 {
+							off + oi * aLen
+						} else {
+							baseOff
+						}
+						// SAFETY: Buffers are pinned; `aLen >= 1` and `aStr == 1` keep `xs[rowOff..rowOff+aLen)` in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = MaxContigF32Ptr(xs.AsPtr() + rowOff, aLen)
+						}
+						oi += 1
+						if !(plan.isContig && plan.innerProd == 1) && oi < plan.outNumel {
+							match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+								.Some(nextOff) => baseOff = nextOff
+								.None => break
+							}
+						}
+					}
+				}
+				return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.F32(dst))
+			}
+			.F64(xs) => {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are initialized below.
+				let dst = unsafe { core.AllocF64Uninit(plan.outNumel) }
+				let coords = ZeroCoords(plan.outerShape.Len())
+				var baseOff = off
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						let rowOff = if plan.isContig && plan.innerProd == 1 {
+							off + oi * aLen
+						} else {
+							baseOff
+						}
+						// SAFETY: Buffers are pinned; `aLen >= 1` and `aStr == 1` keep `xs[rowOff..rowOff+aLen)` in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = MaxContigF64Ptr(xs.AsPtr() + rowOff, aLen)
+						}
+						oi += 1
+						if !(plan.isContig && plan.innerProd == 1) && oi < plan.outNumel {
+							match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+								.Some(nextOff) => baseOff = nextOff
+								.None => break
+							}
+						}
+					}
+				}
+				return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.F64(dst))
+			}
+			_ => {}
+		}
+	}
+
+	let coords = ZeroCoords(plan.outerShape.Len())
+	var baseOff = off
+	let outStorage = match storage {
+		.F32(xs) => {
+			let dst = List[F32].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if math.IsNaN(v as F64) || v > best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(xs) => {
+			let dst = List[F64].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if math.IsNaN(v) || v > best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(xs) => {
+			let dst = List[I64].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if v > best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(xs) => {
+			let dst = List[U8].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if v > best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.U8(dst)
+		}
+	}
+	core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, outStorage)
+}
+
+/// Axis-aware minimum reduction with optional `keepDims` (preserves input `DType`).
+pub fun Min(t: core.Tensor, axis: I64, keepDims: Bool) -> core.Tensor ! core.TensorError {
+	let plan = try BuildReducePlan(t, axis, keepDims)
+	if plan.axisLen == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute Min over empty axis"))
+	}
+	let dtype = t.DType()
+	let outStrides = try core.DefaultStrides(plan.outShape)
+	if plan.outNumel == 0 {
+		return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.Zeros(dtype, 0))
+	}
+	let aLen = plan.axisLen
+	let aStr = plan.axisStride
+	let off = t.Offset()
+	let storage = t.RawStorage()
+
+	if aStr == 1 {
+		match storage {
+			.F32(xs) => {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are initialized below.
+				let dst = unsafe { core.AllocF32Uninit(plan.outNumel) }
+				let coords = ZeroCoords(plan.outerShape.Len())
+				var baseOff = off
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						let rowOff = if plan.isContig && plan.innerProd == 1 {
+							off + oi * aLen
+						} else {
+							baseOff
+						}
+						// SAFETY: Buffers are pinned; `aLen >= 1` and `aStr == 1` keep `xs[rowOff..rowOff+aLen)` in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = MinContigF32Ptr(xs.AsPtr() + rowOff, aLen)
+						}
+						oi += 1
+						if !(plan.isContig && plan.innerProd == 1) && oi < plan.outNumel {
+							match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+								.Some(nextOff) => baseOff = nextOff
+								.None => break
+							}
+						}
+					}
+				}
+				return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.F32(dst))
+			}
+			.F64(xs) => {
+				// SAFETY: `plan.outNumel > 0`; all `plan.outNumel` slots are initialized below.
+				let dst = unsafe { core.AllocF64Uninit(plan.outNumel) }
+				let coords = ZeroCoords(plan.outerShape.Len())
+				var baseOff = off
+				fixed (xs, dst) {
+					var oi: I64 = 0
+					for oi < plan.outNumel {
+						let rowOff = if plan.isContig && plan.innerProd == 1 {
+							off + oi * aLen
+						} else {
+							baseOff
+						}
+						// SAFETY: Buffers are pinned; `aLen >= 1` and `aStr == 1` keep `xs[rowOff..rowOff+aLen)` in-bounds.
+						unsafe {
+							*(dst.AsPtr() + oi) = MinContigF64Ptr(xs.AsPtr() + rowOff, aLen)
+						}
+						oi += 1
+						if !(plan.isContig && plan.innerProd == 1) && oi < plan.outNumel {
+							match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+								.Some(nextOff) => baseOff = nextOff
+								.None => break
+							}
+						}
+					}
+				}
+				return core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, core.Storage.F64(dst))
+			}
+			_ => {}
+		}
+	}
+
+	let coords = ZeroCoords(plan.outerShape.Len())
+	var baseOff = off
+	let outStorage = match storage {
+		.F32(xs) => {
+			let dst = List[F32].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if math.IsNaN(v as F64) || v < best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(xs) => {
+			let dst = List[F64].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if math.IsNaN(v) || v < best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(xs) => {
+			let dst = List[I64].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if v < best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(xs) => {
+			let dst = List[U8].WithCapacity(plan.outNumel)
+			var outIdx: I64 = 0
+			for outIdx < plan.outNumel {
+				var best = xs[baseOff]
+				var k: I64 = 1
+				for k < aLen {
+					let v = xs[baseOff + k * aStr]
+					if v < best {
+						best = v
+					}
+					k += 1
+				}
+				dst.Push(best)
+				outIdx += 1
+				if outIdx < plan.outNumel {
+					match core.StepOdometer(plan.outerShape, plan.outerStrides, coords, baseOff) {
+						.Some(nextOff) => baseOff = nextOff
+						.None => break
+					}
+				}
+			}
+			core.Storage.U8(dst)
+		}
+	}
+	core.Tensor.FromParts(dtype, plan.outShape, outStrides, 0, outStorage)
+}

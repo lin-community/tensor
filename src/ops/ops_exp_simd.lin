@@ -1,0 +1,155 @@
+//! Zero-GC SIMD exponential kernels (`ExpF32Ptr`, `ExpF64Ptr`) (`tensor.ops`).
+@file:NoGC
+@file:Unsafe
+
+import core.math
+import core.simd
+
+/// Fast, accurate `F32x4` exponential on normal finite range `[-87.0, 87.0]` (Cody-Waite + degree-6 Horner).
+@Inline
+@NoGC
+fun ExpNormalF32x4(x: simd.F32x4) -> simd.F32x4 {
+	let invLn2 = simd.F32x4.Splat(1.4426950408889634f32)
+	let ln2Hi = simd.F32x4.Splat(0.693145751953125f32)
+	let ln2Lo = simd.F32x4.Splat(1.428606765330187e-6f32)
+	let kf = x * invLn2
+	let k0 = (if kf.x0 >= 0.0f32 {
+		kf.x0 + 0.5f32
+	} else {
+		kf.x0 - 0.5f32
+	}) as I32
+	let k1 = (if kf.x1 >= 0.0f32 {
+		kf.x1 + 0.5f32
+	} else {
+		kf.x1 - 0.5f32
+	}) as I32
+	let k2 = (if kf.x2 >= 0.0f32 {
+		kf.x2 + 0.5f32
+	} else {
+		kf.x2 - 0.5f32
+	}) as I32
+	let k3 = (if kf.x3 >= 0.0f32 {
+		kf.x3 + 0.5f32
+	} else {
+		kf.x3 - 0.5f32
+	}) as I32
+	let kv = simd.F32x4.New(k0 as F32, k1 as F32, k2 as F32, k3 as F32)
+	let r = x - kv * ln2Hi - kv * ln2Lo
+	let c6 = simd.F32x4.Splat(0.0013888889225199819f32)
+	let c5 = simd.F32x4.Splat(0.008333333767950535f32)
+	let c4 = simd.F32x4.Splat(0.0416666679084301f32)
+	let c3 = simd.F32x4.Splat(0.1666666716337204f32)
+	let c2 = simd.F32x4.Splat(0.5f32)
+	let c1 = simd.F32x4.Splat(1.0f32)
+	let p = c6.Fma(r, c5).Fma(r, c4).Fma(r, c3).Fma(r, c2).Fma(r, c1).Fma(r, c1)
+	let s0 = F32.FromBits(((k0 + 127i32) as U32) << 23u32)
+	let s1 = F32.FromBits(((k1 + 127i32) as U32) << 23u32)
+	let s2 = F32.FromBits(((k2 + 127i32) as U32) << 23u32)
+	let s3 = F32.FromBits(((k3 + 127i32) as U32) << 23u32)
+	p * simd.F32x4.New(s0, s1, s2, s3)
+}
+
+/// Fast, full-precision (< 1 ULP) `F64x2` exponential on normal finite range `[-700.0, 700.0]` (Cody-Waite + degree-12 Horner).
+@Inline
+@NoGC
+fun ExpNormalF64x2(x: simd.F64x2) -> simd.F64x2 {
+	let invLn2 = simd.F64x2.Splat(1.44269504088896340736)
+	let ln2Hi = simd.F64x2.Splat(0.693147180369123816490)
+	let ln2Lo = simd.F64x2.Splat(1.90821492927058770002e-10)
+	let kf = x * invLn2
+	let k0 = (if kf.x0 >= 0.0 {
+		kf.x0 + 0.5
+	} else {
+		kf.x0 - 0.5
+	}) as I64
+	let k1 = (if kf.x1 >= 0.0 {
+		kf.x1 + 0.5
+	} else {
+		kf.x1 - 0.5
+	}) as I64
+	let kv = simd.F64x2.New(k0 as F64, k1 as F64)
+	let r = x - kv * ln2Hi - kv * ln2Lo
+	let c12 = simd.F64x2.Splat(2.08767569878680989792e-9)
+	let c11 = simd.F64x2.Splat(2.50521083854417187751e-8)
+	let c10 = simd.F64x2.Splat(2.75573192239858906526e-7)
+	let c9 = simd.F64x2.Splat(2.75573192239858906526e-6)
+	let c8 = simd.F64x2.Splat(2.48015873015873015873e-5)
+	let c7 = simd.F64x2.Splat(1.98412698412698412698e-4)
+	let c6 = simd.F64x2.Splat(1.38888888888888888889e-3)
+	let c5 = simd.F64x2.Splat(8.33333333333333333333e-3)
+	let c4 = simd.F64x2.Splat(4.16666666666666666667e-2)
+	let c3 = simd.F64x2.Splat(1.66666666666666666667e-1)
+	let c2 = simd.F64x2.Splat(0.5)
+	let c1 = simd.F64x2.Splat(1.0)
+	let p = c12.Fma(r, c11)
+		.Fma(r, c10)
+		.Fma(r, c9)
+		.Fma(r, c8)
+		.Fma(r, c7)
+		.Fma(r, c6)
+		.Fma(r, c5)
+		.Fma(r, c4)
+		.Fma(r, c3)
+		.Fma(r, c2)
+		.Fma(r, c1)
+		.Fma(r, c1)
+	let s0 = F64.FromBits(((k0 + 1023) as U64) << 52u64)
+	let s1 = F64.FromBits(((k1 + 1023) as U64) << 52u64)
+	p * simd.F64x2.New(s0, s1)
+}
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
+@NoGC
+unsafe fun ExpF32Ptr(a: *F32, dst: *F32, n: I64) {
+	var i: I64 = 0
+	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store (and scalar fallback lanes) within `[0..n)`.
+		unsafe {
+			let v = simd.F32x4.Load(a + i)
+			let ok = v.x0 >= -87.0f32 && v.x0 <= 87.0f32 && v.x1 >= -87.0f32 && v.x1 <= 87.0f32 &&
+				v.x2 >= -87.0f32 && v.x2 <= 87.0f32 && v.x3 >= -87.0f32 && v.x3 <= 87.0f32
+			if ok {
+				ExpNormalF32x4(v).Store(dst + i)
+			} else {
+				*(dst + i) = math.Exp(v.x0 as F64) as F32
+				*(dst + i + 1) = math.Exp(v.x1 as F64) as F32
+				*(dst + i + 2) = math.Exp(v.x2 as F64) as F32
+				*(dst + i + 3) = math.Exp(v.x3 as F64) as F32
+			}
+		}
+		i += 4
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
+		unsafe {
+			*(dst + i) = math.Exp(*(a + i) as F64) as F32
+		}
+		i += 1
+	}
+}
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
+@NoGC
+unsafe fun ExpF64Ptr(a: *F64, dst: *F64, n: I64) {
+	var i: I64 = 0
+	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store (and scalar fallback lanes) within `[0..n)`.
+		unsafe {
+			let v = simd.F64x2.Load(a + i)
+			if v.x0 >= -700.0 && v.x0 <= 700.0 && v.x1 >= -700.0 && v.x1 <= 700.0 {
+				ExpNormalF64x2(v).Store(dst + i)
+			} else {
+				*(dst + i) = math.Exp(v.x0)
+				*(dst + i + 1) = math.Exp(v.x1)
+			}
+		}
+		i += 2
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
+		unsafe {
+			*(dst + i) = math.Exp(*(a + i))
+		}
+		i += 1
+	}
+}

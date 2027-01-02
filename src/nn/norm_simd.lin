@@ -7,6 +7,7 @@ import core.simd
 
 // --- RMSNorm / LayerNorm SIMD Kernels ---
 
+// SAFETY: Caller guarantees pinned valid `src[0..rows*d)`, `dst[0..rows*d)`, and `wPtr[0..d)` when `hasW` is true (`rows >= 0, d > 0`).
 @NoGC
 unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64, d: I64, eps: F64) {
 	let invD = 1.0 / d as F64
@@ -23,6 +24,7 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 			var a2 = simd.F32x4.Zero()
 			var a3 = simd.F32x4.Zero()
 			for j < chunkEnd {
+				// SAFETY: `j < chunkEnd <= d` with 16-element alignment keeps all four 4-lane loads inside `sRow[0..d)`.
 				unsafe {
 					let v0 = simd.F32x4.Load(sRow + j)
 					let v1 = simd.F32x4.Load(sRow + j + 4)
@@ -38,6 +40,7 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 			sumSq += (a0 + a1 + (a2 + a3)).Sum() as F64
 		}
 		for j < d {
+			// SAFETY: Loop guard `j < d` keeps scalar read inside `sRow[0..d)`.
 			unsafe {
 				let v = *(sRow + j) as F64
 				sumSq += v * v
@@ -49,6 +52,7 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 		j = 0
 		if hasW {
 			for j + 16 <= d {
+				// SAFETY: `j + 16 <= d` and `hasW` keep all 4-lane loads from `sRow`/`wPtr` and stores to `dRow` in-bounds.
 				unsafe {
 					(simd.F32x4.Load(sRow + j) * invV * simd.F32x4.Load(wPtr + j)).Store(dRow + j)
 					(simd.F32x4.Load(sRow + j + 4) * invV * simd.F32x4.Load(wPtr + j + 4)).Store(dRow + j + 4)
@@ -58,12 +62,14 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 				j += 16
 			}
 			for j + 4 <= d {
+				// SAFETY: `j + 4 <= d` and `hasW` keep 4-lane loads and store inside `[0..d)`.
 				unsafe {
 					(simd.F32x4.Load(sRow + j) * invV * simd.F32x4.Load(wPtr + j)).Store(dRow + j)
 				}
 				j += 4
 			}
 			for j < d {
+				// SAFETY: `j < d` and `hasW` keep scalar loads and store inside `[0..d)`.
 				unsafe {
 					*(dRow + j) = *(sRow + j) * invRms * *(wPtr + j)
 				}
@@ -71,6 +77,7 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 			}
 		} else {
 			for j + 16 <= d {
+				// SAFETY: `j + 16 <= d` keeps all four 4-lane loads and stores inside `[0..d)`.
 				unsafe {
 					(simd.F32x4.Load(sRow + j) * invV).Store(dRow + j)
 					(simd.F32x4.Load(sRow + j + 4) * invV).Store(dRow + j + 4)
@@ -80,12 +87,14 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 				j += 16
 			}
 			for j + 4 <= d {
+				// SAFETY: `j + 4 <= d` keeps 4-lane load and store inside `[0..d)`.
 				unsafe {
 					(simd.F32x4.Load(sRow + j) * invV).Store(dRow + j)
 				}
 				j += 4
 			}
 			for j < d {
+				// SAFETY: `j < d` keeps scalar load and store inside `[0..d)`.
 				unsafe {
 					*(dRow + j) = *(sRow + j) * invRms
 				}
@@ -96,6 +105,7 @@ unsafe fun RMSNormF32Ptr(src: *F32, dst: *F32, wPtr: *F32, hasW: Bool, rows: I64
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid `src[0..rows*d)`, `dst[0..rows*d)`, and `wPtr[0..d)` when `hasW` is true (`rows >= 0, d > 0`).
 @NoGC
 unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64, d: I64, eps: F64) {
 	let invD = 1.0 / d as F64
@@ -109,6 +119,7 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 		var a3 = simd.F64x2.Zero()
 		var j: I64 = 0
 		for j + 8 <= d {
+			// SAFETY: Loop guard `j + 8 <= d` keeps all four 2-lane loads inside `sRow[0..d)`.
 			unsafe {
 				let v0 = simd.F64x2.Load(sRow + j)
 				let v1 = simd.F64x2.Load(sRow + j + 2)
@@ -123,6 +134,7 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 		}
 		var sumSq = (a0 + a1 + (a2 + a3)).Sum()
 		for j < d {
+			// SAFETY: Loop guard `j < d` keeps scalar read inside `sRow[0..d)`.
 			unsafe {
 				let v = *(sRow + j)
 				sumSq += v * v
@@ -134,6 +146,7 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 		j = 0
 		if hasW {
 			for j + 8 <= d {
+				// SAFETY: `j + 8 <= d` and `hasW` keep all 2-lane loads from `sRow`/`wPtr` and stores to `dRow` in-bounds.
 				unsafe {
 					(simd.F64x2.Load(sRow + j) * invV * simd.F64x2.Load(wPtr + j)).Store(dRow + j)
 					(simd.F64x2.Load(sRow + j + 2) * invV * simd.F64x2.Load(wPtr + j + 2)).Store(dRow + j + 2)
@@ -143,12 +156,14 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 				j += 8
 			}
 			for j + 2 <= d {
+				// SAFETY: `j + 2 <= d` and `hasW` keep 2-lane loads and store inside `[0..d)`.
 				unsafe {
 					(simd.F64x2.Load(sRow + j) * invV * simd.F64x2.Load(wPtr + j)).Store(dRow + j)
 				}
 				j += 2
 			}
 			for j < d {
+				// SAFETY: `j < d` and `hasW` keep scalar loads and store inside `[0..d)`.
 				unsafe {
 					*(dRow + j) = *(sRow + j) * invRms * *(wPtr + j)
 				}
@@ -156,6 +171,7 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 			}
 		} else {
 			for j + 8 <= d {
+				// SAFETY: `j + 8 <= d` keeps all four 2-lane loads and stores inside `[0..d)`.
 				unsafe {
 					(simd.F64x2.Load(sRow + j) * invV).Store(dRow + j)
 					(simd.F64x2.Load(sRow + j + 2) * invV).Store(dRow + j + 2)
@@ -165,12 +181,14 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 				j += 8
 			}
 			for j + 2 <= d {
+				// SAFETY: `j + 2 <= d` keeps 2-lane load and store inside `[0..d)`.
 				unsafe {
 					(simd.F64x2.Load(sRow + j) * invV).Store(dRow + j)
 				}
 				j += 2
 			}
 			for j < d {
+				// SAFETY: `j < d` keeps scalar load and store inside `[0..d)`.
 				unsafe {
 					*(dRow + j) = *(sRow + j) * invRms
 				}
@@ -181,6 +199,7 @@ unsafe fun RMSNormF64Ptr(src: *F64, dst: *F64, wPtr: *F64, hasW: Bool, rows: I64
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid `src[0..rows*d)`, `dst[0..rows*d)`, `wPtr[0..d)` if `hasW`, and `bPtr[0..d)` if `hasB` (`rows >= 0, d > 0`).
 @NoGC
 unsafe fun LayerNormF32Ptr(
 	src: *F32,
@@ -207,6 +226,7 @@ unsafe fun LayerNormF32Ptr(
 			var a2 = simd.F32x4.Zero()
 			var a3 = simd.F32x4.Zero()
 			for j < chunkEnd {
+				// SAFETY: `j < chunkEnd <= d` with 16-element alignment keeps all four 4-lane loads inside `sRow[0..d)`.
 				unsafe {
 					a0 = a0 + simd.F32x4.Load(sRow + j)
 					a1 = a1 + simd.F32x4.Load(sRow + j + 4)
@@ -218,6 +238,7 @@ unsafe fun LayerNormF32Ptr(
 			sum += (a0 + a1 + (a2 + a3)).Sum() as F64
 		}
 		for j < d {
+			// SAFETY: Loop guard `j < d` keeps scalar read inside `sRow[0..d)`.
 			unsafe {
 				sum += *(sRow + j) as F64
 			}
@@ -236,6 +257,7 @@ unsafe fun LayerNormF32Ptr(
 			var v2 = simd.F32x4.Zero()
 			var v3 = simd.F32x4.Zero()
 			for j < chunkEnd {
+				// SAFETY: `j < chunkEnd <= d` with 16-element alignment keeps all four 4-lane loads inside `sRow[0..d)`.
 				unsafe {
 					let d0 = simd.F32x4.Load(sRow + j) - meanV
 					let d1 = simd.F32x4.Load(sRow + j + 4) - meanV
@@ -251,6 +273,7 @@ unsafe fun LayerNormF32Ptr(
 			m2 += (v0 + v1 + (v2 + v3)).Sum() as F64
 		}
 		for j < d {
+			// SAFETY: Loop guard `j < d` keeps scalar read inside `sRow[0..d)`.
 			unsafe {
 				let diff = *(sRow + j) as F64 - mean64
 				m2 += diff * diff
@@ -262,6 +285,7 @@ unsafe fun LayerNormF32Ptr(
 		let invV = simd.F32x4.Splat(invStd)
 		j = 0
 		for j + 4 <= d {
+			// SAFETY: `j + 4 <= d` keeps 4-lane loads from `sRow`, `wPtr` (if `hasW`), `bPtr` (if `hasB`) and store to `dRow` in-bounds.
 			unsafe {
 				var norm = (simd.F32x4.Load(sRow + j) - meanV) * invV
 				if hasW {
@@ -275,6 +299,7 @@ unsafe fun LayerNormF32Ptr(
 			j += 4
 		}
 		for j < d {
+			// SAFETY: `j < d` keeps scalar loads from `sRow`, `wPtr` (if `hasW`), `bPtr` (if `hasB`) and store to `dRow` in-bounds.
 			unsafe {
 				var norm = (*(sRow + j) - mean32) * invStd
 				if hasW {
@@ -291,6 +316,7 @@ unsafe fun LayerNormF32Ptr(
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid `src[0..rows*d)`, `dst[0..rows*d)`, `wPtr[0..d)` if `hasW`, and `bPtr[0..d)` if `hasB` (`rows >= 0, d > 0`).
 @NoGC
 unsafe fun LayerNormF64Ptr(
 	src: *F64,
@@ -314,6 +340,7 @@ unsafe fun LayerNormF64Ptr(
 		var s3 = simd.F64x2.Zero()
 		var j: I64 = 0
 		for j + 8 <= d {
+			// SAFETY: Loop guard `j + 8 <= d` keeps all four 2-lane loads inside `sRow[0..d)`.
 			unsafe {
 				s0 = s0 + simd.F64x2.Load(sRow + j)
 				s1 = s1 + simd.F64x2.Load(sRow + j + 2)
@@ -324,6 +351,7 @@ unsafe fun LayerNormF64Ptr(
 		}
 		var sum = (s0 + s1 + (s2 + s3)).Sum()
 		for j < d {
+			// SAFETY: Loop guard `j < d` keeps scalar read inside `sRow[0..d)`.
 			unsafe {
 				sum += *(sRow + j)
 			}
@@ -338,6 +366,7 @@ unsafe fun LayerNormF64Ptr(
 		var v3 = simd.F64x2.Zero()
 		j = 0
 		for j + 8 <= d {
+			// SAFETY: Loop guard `j + 8 <= d` keeps all four 2-lane loads inside `sRow[0..d)`.
 			unsafe {
 				let d0 = simd.F64x2.Load(sRow + j) - meanV
 				let d1 = simd.F64x2.Load(sRow + j + 2) - meanV
@@ -352,6 +381,7 @@ unsafe fun LayerNormF64Ptr(
 		}
 		var m2 = (v0 + v1 + (v2 + v3)).Sum()
 		for j < d {
+			// SAFETY: Loop guard `j < d` keeps scalar read inside `sRow[0..d)`.
 			unsafe {
 				let diff = *(sRow + j) - mean
 				m2 += diff * diff
@@ -363,6 +393,7 @@ unsafe fun LayerNormF64Ptr(
 		let invV = simd.F64x2.Splat(invStd)
 		j = 0
 		for j + 2 <= d {
+			// SAFETY: `j + 2 <= d` keeps 2-lane loads from `sRow`, `wPtr` (if `hasW`), `bPtr` (if `hasB`) and store to `dRow` in-bounds.
 			unsafe {
 				var norm = (simd.F64x2.Load(sRow + j) - meanV) * invV
 				if hasW {
@@ -376,6 +407,7 @@ unsafe fun LayerNormF64Ptr(
 			j += 2
 		}
 		for j < d {
+			// SAFETY: `j < d` keeps scalar loads from `sRow`, `wPtr` (if `hasW`), `bPtr` (if `hasB`) and store to `dRow` in-bounds.
 			unsafe {
 				var norm = (*(sRow + j) - mean) * invStd
 				if hasW {

@@ -1,0 +1,394 @@
+//! Elementwise unary math operations (`Clamp`, `Neg`, `Abs`, `Exp`, `Log`, `Sqrt`, `Sin`, `Cos`, `Tanh`, `Reciprocal`, `Square`) (`tensor.ops`).
+
+import core.math
+import tensor.core
+
+/// Numerically stable hyperbolic tangent `tanh(x)` without intermediate overflow.
+pub fun TanhF64(x: F64) -> F64 {
+	if math.IsNaN(x) {
+		return x
+	}
+	if x >= 20.0 {
+		return 1.0
+	}
+	if x <= -20.0 {
+		return -1.0
+	}
+	if x >= 0.0 {
+		let e = math.Exp(-2.0 * x)
+		return (1.0 - e) / (1.0 + e)
+	}
+	let e = math.Exp(2.0 * x)
+	(e - 1.0) / (e + 1.0)
+}
+
+/// Clamps every element of `a` to `[lo, hi]`.
+pub fun Clamp(a: core.Tensor, lo: F64, hi: F64) -> core.Tensor ! core.TensorError {
+	if lo > hi {
+		return .Err(core.TensorError.New(.InvalidShape, "Clamp requires lo <= hi"))
+	}
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	let outStorage = match c.RawStorage() {
+		.F32(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are initialized by `ClampF32Ptr` when `n > 0`.
+			let dst = unsafe { core.AllocF32Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+					unsafe {
+						ClampF32Ptr(src.AsPtr(), lo as F32, hi as F32, dst.AsPtr(), n)
+					}
+				}
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are initialized by `ClampF64Ptr` when `n > 0`.
+			let dst = unsafe { core.AllocF64Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+					unsafe {
+						ClampF64Ptr(src.AsPtr(), lo, hi, dst.AsPtr(), n)
+					}
+				}
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let loI = lo as I64
+			let hiI = hi as I64
+			let dst = List[I64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.ClampI64(src[i], loI, hiI))
+				i += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(src) => {
+			let loU = lo as U8
+			let hiU = hi as U8
+			let dst = List[U8].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				let x = src[i]
+				let v = if x < loU {
+					loU
+				} else if x > hiU {
+					hiU
+				} else {
+					x
+				}
+				dst.Push(v)
+				i += 1
+			}
+			core.Storage.U8(dst)
+		}
+	}
+	core.Tensor.FromParts(c.DType(), sh, st, 0, outStorage)
+}
+
+/// Elementwise negation `-x` (fails on unsigned `U8`).
+pub fun Neg(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype == .U8 {
+		return .Err(core.TensorError.New(.InvalidDType, "cannot negate unsigned U8 tensor"))
+	}
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	let outStorage = match c.RawStorage() {
+		.F32(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are initialized by `NegF32Ptr` when `n > 0`.
+			let dst = unsafe { core.AllocF32Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+					unsafe {
+						NegF32Ptr(src.AsPtr(), dst.AsPtr(), n)
+					}
+				}
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are initialized by `NegF64Ptr` when `n > 0`.
+			let dst = unsafe { core.AllocF64Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+					unsafe {
+						NegF64Ptr(src.AsPtr(), dst.AsPtr(), n)
+					}
+				}
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let dst = List[I64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(-src[i])
+				i += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(_) => return .Err(core.TensorError.New(.InvalidDType, "cannot negate unsigned U8 tensor"))
+	}
+	core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+}
+
+/// Elementwise absolute value `|x|`.
+pub fun Abs(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	let outStorage = match c.RawStorage() {
+		.F32(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are initialized by `AbsF32Ptr` when `n > 0`.
+			let dst = unsafe { core.AllocF32Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+					unsafe {
+						AbsF32Ptr(src.AsPtr(), dst.AsPtr(), n)
+					}
+				}
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are initialized by `AbsF64Ptr` when `n > 0`.
+			let dst = unsafe { core.AllocF64Uninit(n) }
+			if n > 0 {
+				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+					unsafe {
+						AbsF64Ptr(src.AsPtr(), dst.AsPtr(), n)
+					}
+				}
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let dst = List[I64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(math.AbsI64(src[i]))
+				i += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(src) => {
+			let dst = List[U8].WithCapacity(n)
+			if n > 0 {
+				dst.AppendSlice(src.AsSlice())
+			}
+			core.Storage.U8(dst)
+		}
+	}
+	core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+}
+
+fun ApplyUnaryFloat(a: core.Tensor, f: (F64) -> F64) -> core.Tensor ! core.TensorError {
+	let c = a.Contiguous()
+	let n = c.NumEl()
+	let sh = c.Shape()
+	let st = try core.DefaultStrides(sh)
+	match c.RawStorage() {
+		.F32(src) => {
+			let dst = List[F32].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i] as F64) as F32)
+				i += 1
+			}
+			core.Tensor.FromParts(.F32, sh, st, 0, core.Storage.F32(dst))
+		}
+		.F64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i]))
+				i += 1
+			}
+			core.Tensor.FromParts(.F64, sh, st, 0, core.Storage.F64(dst))
+		}
+		.I64(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i] as F64))
+				i += 1
+			}
+			core.Tensor.FromParts(.F64, sh, st, 0, core.Storage.F64(dst))
+		}
+		.U8(src) => {
+			let dst = List[F64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				dst.Push(f(src[i] as F64))
+				i += 1
+			}
+			core.Tensor.FromParts(.F64, sh, st, 0, core.Storage.F64(dst))
+		}
+	}
+}
+
+/// Elementwise natural exponential `e^x` (integer inputs promote to `F64`).
+pub fun Exp(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype == .F32 || dtype == .F64 {
+		let c = a.Contiguous()
+		let n = c.NumEl()
+		let sh = c.Shape()
+		let st = try core.DefaultStrides(sh)
+		let outStorage = match c.RawStorage() {
+			.F32(src) => {
+				// SAFETY: `n >= 0`; all `n` slots are initialized by `ExpF32Ptr` when `n > 0`.
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				if n > 0 {
+					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+						unsafe {
+							ExpF32Ptr(src.AsPtr(), dst.AsPtr(), n)
+						}
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(src) => {
+				// SAFETY: `n >= 0`; all `n` slots are initialized by `ExpF64Ptr` when `n > 0`.
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				if n > 0 {
+					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+						unsafe {
+							ExpF64Ptr(src.AsPtr(), dst.AsPtr(), n)
+						}
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(dtype, 0)
+		}
+		return core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+	}
+	ApplyUnaryFloat(a, (x: F64) => math.Exp(x))
+}
+
+/// Elementwise natural logarithm `ln(x)` (integer inputs promote to `F64`).
+pub fun Log(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Ln(x))
+}
+
+/// Elementwise square root `sqrt(x)` (integer inputs promote to `F64`).
+pub fun Sqrt(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype == .F32 || dtype == .F64 {
+		let c = a.Contiguous()
+		let n = c.NumEl()
+		let sh = c.Shape()
+		let st = try core.DefaultStrides(sh)
+		let outStorage = match c.RawStorage() {
+			.F32(src) => {
+				// SAFETY: `n >= 0`; all `n` slots are initialized by `SqrtF32Ptr` when `n > 0`.
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				if n > 0 {
+					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+						unsafe {
+							SqrtF32Ptr(src.AsPtr(), dst.AsPtr(), n)
+						}
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(src) => {
+				// SAFETY: `n >= 0`; all `n` slots are initialized by `SqrtF64Ptr` when `n > 0`.
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				if n > 0 {
+					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+						unsafe {
+							SqrtF64Ptr(src.AsPtr(), dst.AsPtr(), n)
+						}
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(dtype, 0)
+		}
+		return core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+	}
+	ApplyUnaryFloat(a, (x: F64) => math.Sqrt(x))
+}
+
+/// Elementwise sine `sin(x)` (integer inputs promote to `F64`).
+pub fun Sin(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Sin(x))
+}
+
+/// Elementwise cosine `cos(x)` (integer inputs promote to `F64`).
+pub fun Cos(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => math.Cos(x))
+}
+
+/// Elementwise hyperbolic tangent `tanh(x)` (integer inputs promote to `F64`).
+pub fun Tanh(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	ApplyUnaryFloat(a, (x: F64) => TanhF64(x))
+}
+
+/// Elementwise reciprocal `1 / x` (integer inputs promote to `F64`).
+pub fun Reciprocal(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype == .F32 || dtype == .F64 {
+		let c = a.Contiguous()
+		let n = c.NumEl()
+		let sh = c.Shape()
+		let st = try core.DefaultStrides(sh)
+		let outStorage = match c.RawStorage() {
+			.F32(src) => {
+				// SAFETY: `n >= 0`; all `n` slots are initialized by `ReciprocalF32Ptr` when `n > 0`.
+				let dst = unsafe { core.AllocF32Uninit(n) }
+				if n > 0 {
+					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+						unsafe {
+							ReciprocalF32Ptr(src.AsPtr(), dst.AsPtr(), n)
+						}
+					}
+				}
+				core.Storage.F32(dst)
+			}
+			.F64(src) => {
+				// SAFETY: `n >= 0`; all `n` slots are initialized by `ReciprocalF64Ptr` when `n > 0`.
+				let dst = unsafe { core.AllocF64Uninit(n) }
+				if n > 0 {
+					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
+						unsafe {
+							ReciprocalF64Ptr(src.AsPtr(), dst.AsPtr(), n)
+						}
+					}
+				}
+				core.Storage.F64(dst)
+			}
+			_ => core.Storage.Zeros(dtype, 0)
+		}
+		return core.Tensor.FromParts(dtype, sh, st, 0, outStorage)
+	}
+	ApplyUnaryFloat(a, (x: F64) => 1.0 / x)
+}
+
+/// Elementwise square `x * x`.
+pub fun Square(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	Mul(a, a)
+}

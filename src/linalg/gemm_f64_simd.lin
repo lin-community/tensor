@@ -1,16 +1,16 @@
-//! Zero-GC F64/I64 SIMD cache-blocked GEMM (4x4 FMA micro-kernel) and F64 dot product (`tensor.linalg`).
+//! Zero-GC F64 SIMD cache-blocked GEMM (4x4 FMA micro-kernel) and F64 dot product (`tensor.linalg`).
 @file:NoGC
 @file:Unsafe
 
 import core.math
 import core.simd
 
-const TILE_M_F64: I64 = 64
+const TILE_M_F64: I64 = 32
 const TILE_N_F64: I64 = 64
 const TILE_K_F64: I64 = 64
-const TILE_I64: I64 = 64
 
 /// Packs `A[0..mc, 0..kc]` into 4-row interleaved panels of size `4 * kc` for `F64`.
+// SAFETY: Caller guarantees `a` is valid for `[0..mc)` x `[0..kc)` with `(aRowS, aColS)` and `packA` has capacity `PadUp(mc, 4) * kc`.
 @NoGC
 unsafe fun PackPanelAF64(a: *F64, aRowS: I64, aColS: I64, mc: I64, kc: I64, packA: *F64) {
 	var dst = packA
@@ -23,6 +23,7 @@ unsafe fun PackPanelAF64(a: *F64, aRowS: I64, aColS: I64, mc: I64, kc: I64, pack
 		if aColS == 1 {
 			var p: I64 = 0
 			for p < kc {
+				// SAFETY: `i + 4 <= mc` and `p < kc` bound all 4 row reads and 4 packed writes.
 				unsafe {
 					*(dst + 0) = *(r0 + p)
 					*(dst + 1) = *(r1 + p)
@@ -36,6 +37,7 @@ unsafe fun PackPanelAF64(a: *F64, aRowS: I64, aColS: I64, mc: I64, kc: I64, pack
 			var p: I64 = 0
 			for p < kc {
 				let off = p * aColS
+				// SAFETY: `i + 4 <= mc` and `p < kc` bound all 4 strided reads and 4 packed writes.
 				unsafe {
 					*(dst + 0) = *(r0 + off)
 					*(dst + 1) = *(r1 + off)
@@ -53,6 +55,7 @@ unsafe fun PackPanelAF64(a: *F64, aRowS: I64, aColS: I64, mc: I64, kc: I64, pack
 		var p: I64 = 0
 		for p < kc {
 			let colOff = p * aColS
+			// SAFETY: Tail rows `0..rem` (< 4) stay within `mc`; remaining slots zero-pad the padded 4-row panel.
 			unsafe {
 				*(dst + 0) = *(a + i * aRowS + colOff)
 				*(dst + 1) = if rem > 1 {
@@ -74,6 +77,7 @@ unsafe fun PackPanelAF64(a: *F64, aRowS: I64, aColS: I64, mc: I64, kc: I64, pack
 }
 
 /// Packs `B[0..kc, 0..nc]` into 4-column contiguous strips of size `kc * 4` for `F64`.
+// SAFETY: Caller guarantees `b` is valid for `[0..kc)` x `[0..nc)` with `(bRowS, bColS)` and `packB` has capacity `kc * PadUp(nc, 4)`.
 @NoGC
 unsafe fun PackPanelBF64(b: *F64, bRowS: I64, bColS: I64, kc: I64, nc: I64, packB: *F64) {
 	var dst = packB
@@ -83,6 +87,7 @@ unsafe fun PackPanelBF64(b: *F64, bRowS: I64, bColS: I64, kc: I64, nc: I64, pack
 			var p: I64 = 0
 			for p < kc {
 				let src = b + p * bRowS + j
+				// SAFETY: `j + 4 <= nc`, `bColS == 1`, and `p < kc` keep both 2-lane loads and stores in-bounds.
 				unsafe {
 					let v0 = simd.F64x2.Load(src)
 					let v1 = simd.F64x2.Load(src + 2)
@@ -96,6 +101,7 @@ unsafe fun PackPanelBF64(b: *F64, bRowS: I64, bColS: I64, kc: I64, nc: I64, pack
 			var p: I64 = 0
 			for p < kc {
 				let row = b + p * bRowS + j * bColS
+				// SAFETY: `j + 4 <= nc` and `p < kc` keep all 4 strided column reads and 4 packed writes in-bounds.
 				unsafe {
 					*(dst + 0) = *(row + 0 * bColS)
 					*(dst + 1) = *(row + 1 * bColS)
@@ -115,12 +121,14 @@ unsafe fun PackPanelBF64(b: *F64, bRowS: I64, bColS: I64, kc: I64, nc: I64, pack
 			let row = b + p * bRowS + j * bColS
 			var c: I64 = 0
 			for c < rem {
+				// SAFETY: `c < rem = nc - j` stays inside row bounds and 4-column strip bounds.
 				unsafe {
 					*(dst + c) = *(row + c * bColS)
 				}
 				c += 1
 			}
 			for c < 4 {
+				// SAFETY: `c < 4` stays inside the padded 4-column strip in `packB`.
 				unsafe {
 					*(dst + c) = 0.0
 				}
@@ -132,7 +140,8 @@ unsafe fun PackPanelBF64(b: *F64, bRowS: I64, bColS: I64, kc: I64, nc: I64, pack
 	}
 }
 
-/// 4x4 `F64x2` FMA register-blocked micro-kernel accumulating into `C[mr x nr]` (with `mr <= 4`, `nr <= 4`).
+/// 4x4 `F64x2` FMA register-blocked micro-kernel accumulating into `C[mr x nr]` (`mr <= 4`, `nr <= 4`).
+// SAFETY: Caller guarantees `apInit` has `4 * kc`, `bpInit` has `4 * kc`, and `c` has `mr` rows of at least `nr` elements with row stride `ldc`.
 @NoGC
 unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: I64, mr: I64, nr: I64) {
 	var c00 = simd.F64x2.Zero()
@@ -147,7 +156,8 @@ unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: 
 	var ap = apInit
 	var bp = bpInit
 	var p: I64 = 0
-	for p + 2 <= kc {
+	for p + 4 <= kc {
+		// SAFETY: `p + 4 <= kc` guarantees 16 elements in `ap` and 16 elements in `bp` are valid.
 		unsafe {
 			let b00 = simd.F64x2.Load(bp)
 			let b01 = simd.F64x2.Load(bp + 2)
@@ -178,12 +188,43 @@ unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: 
 			let a13 = simd.F64x2.Splat(*(ap + 7))
 			c30 = a13.Fma(b10, c30)
 			c31 = a13.Fma(b11, c31)
+
+			let b20 = simd.F64x2.Load(bp + 8)
+			let b21 = simd.F64x2.Load(bp + 10)
+			let a20 = simd.F64x2.Splat(*(ap + 8))
+			c00 = a20.Fma(b20, c00)
+			c01 = a20.Fma(b21, c01)
+			let a21 = simd.F64x2.Splat(*(ap + 9))
+			c10 = a21.Fma(b20, c10)
+			c11 = a21.Fma(b21, c11)
+			let a22 = simd.F64x2.Splat(*(ap + 10))
+			c20 = a22.Fma(b20, c20)
+			c21 = a22.Fma(b21, c21)
+			let a23 = simd.F64x2.Splat(*(ap + 11))
+			c30 = a23.Fma(b20, c30)
+			c31 = a23.Fma(b21, c31)
+
+			let b30 = simd.F64x2.Load(bp + 12)
+			let b31 = simd.F64x2.Load(bp + 14)
+			let a30 = simd.F64x2.Splat(*(ap + 12))
+			c00 = a30.Fma(b30, c00)
+			c01 = a30.Fma(b31, c01)
+			let a31 = simd.F64x2.Splat(*(ap + 13))
+			c10 = a31.Fma(b30, c10)
+			c11 = a31.Fma(b31, c11)
+			let a32 = simd.F64x2.Splat(*(ap + 14))
+			c20 = a32.Fma(b30, c20)
+			c21 = a32.Fma(b31, c21)
+			let a33 = simd.F64x2.Splat(*(ap + 15))
+			c30 = a33.Fma(b30, c30)
+			c31 = a33.Fma(b31, c31)
 		}
-		ap = ap + 8
-		bp = bp + 8
-		p += 2
+		ap = ap + 16
+		bp = bp + 16
+		p += 4
 	}
 	for p < kc {
+		// SAFETY: `p < kc` guarantees 4 elements in `ap` and 4 elements in `bp` are valid.
 		unsafe {
 			let b0 = simd.F64x2.Load(bp)
 			let b1 = simd.F64x2.Load(bp + 2)
@@ -210,6 +251,7 @@ unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: 
 		let r1 = r0 + ldc
 		let r2 = r1 + ldc
 		let r3 = r2 + ldc
+		// SAFETY: `mr == 4 && nr == 4` guarantees all 4 rows of 4 contiguous `F64` slots in `c` are initialized and writable.
 		unsafe {
 			(simd.F64x2.Load(r0) + c00).Store(r0)
 			(simd.F64x2.Load(r0 + 2) + c01).Store(r0 + 2)
@@ -224,6 +266,7 @@ unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: 
 	}
 
 	let tmp = Array[F64, 16].Zero()
+	// SAFETY: `tmp` is a stack `Array[F64, 16]` (4x4); `r < mr <= 4` and `col < nr <= 4` stay within both `tmp` and `c`.
 	unsafe {
 		let tp = tmp.AsPtr()
 		c00.Store(tp)
@@ -249,6 +292,8 @@ unsafe fun MicroKernel4x4F64(apInit: *F64, bpInit: *F64, c: *F64, ldc: I64, kc: 
 }
 
 /// Cache-blocked `@NoGC` GEMM accumulating `C[m x n] += A[m x k] * B[k x n]` for `F64`.
+/// Uses stack-allocated `packA`/`packB` scratch tiles to eliminate heap/GC overhead.
+// SAFETY: Caller guarantees valid non-aliasing pinned `a[m x k]`, `b[k x n]`, and zero-initialized `c[m x n]`.
 @NoGC
 unsafe fun GemmKernelF64Ptr(
 	a: *F64,
@@ -261,24 +306,28 @@ unsafe fun GemmKernelF64Ptr(
 	m: I64,
 	k: I64,
 	n: I64,
-	packA: *F64,
-	packB: *F64,
 ) {
 	if m == 0 || n == 0 || k == 0 {
 		return
 	}
+	let packABuf = Array[F64, 2048].Zero()
+	let packBBuf = Array[F64, 4096].Zero()
+	let packA = packABuf.AsPtr()
+	let packB = packBBuf.AsPtr()
 	var jc: I64 = 0
 	for jc < n {
 		let nc = math.MinI64(TILE_N_F64, n - jc)
 		var pc: I64 = 0
 		for pc < k {
 			let kc = math.MinI64(TILE_K_F64, k - pc)
+			// SAFETY: `pc + kc <= k`, `jc + nc <= n`, and `PadUp(nc, 4) * kc <= 64 * 64 == 4096` fit in `packBBuf`.
 			unsafe {
 				PackPanelBF64(b + pc * bRowS + jc * bColS, bRowS, bColS, kc, nc, packB)
 			}
 			var ic: I64 = 0
 			for ic < m {
 				let mc = math.MinI64(TILE_M_F64, m - ic)
+				// SAFETY: `ic + mc <= m`, `pc + kc <= k`, and `PadUp(mc, 4) * kc <= 32 * 64 == 2048` fit in `packABuf`.
 				unsafe {
 					PackPanelAF64(a + ic * aRowS + pc * aColS, aRowS, aColS, mc, kc, packA)
 				}
@@ -293,6 +342,7 @@ unsafe fun GemmKernelF64Ptr(
 						let mr = math.MinI64(4, mc - ir)
 						let ap = packA + panelIdx * kc * 4
 						let cp = c + (ic + ir) * n + (jc + jr)
+						// SAFETY: `ap`, `bp`, and `cp` point to valid in-bounds packed panels and output sub-tile `[mr x nr]`.
 						unsafe {
 							MicroKernel4x4F64(ap, bp, cp, n, kc, mr, nr)
 						}
@@ -310,88 +360,8 @@ unsafe fun GemmKernelF64Ptr(
 	}
 }
 
-/// Cache-blocked `@NoGC` GEMM for `I64` over raw pointers.
-@NoGC
-unsafe fun GemmKernelI64Ptr(
-	a: *I64,
-	aRowS: I64,
-	aColS: I64,
-	b: *I64,
-	bRowS: I64,
-	bColS: I64,
-	c: *I64,
-	m: I64,
-	k: I64,
-	n: I64,
-	packA: *I64,
-	packB: *I64,
-) {
-	if m == 0 || n == 0 || k == 0 {
-		return
-	}
-	var jc: I64 = 0
-	for jc < n {
-		let nc = math.MinI64(TILE_I64, n - jc)
-		var pc: I64 = 0
-		for pc < k {
-			let kc = math.MinI64(TILE_I64, k - pc)
-			var pb: I64 = 0
-			for pb < kc {
-				let bRow = b + (pc + pb) * bRowS + jc * bColS
-				let dstRow = packB + pb * nc
-				var jb: I64 = 0
-				for jb < nc {
-					unsafe {
-						*(dstRow + jb) = *(bRow + jb * bColS)
-					}
-					jb += 1
-				}
-				pb += 1
-			}
-			var ic: I64 = 0
-			for ic < m {
-				let mc = math.MinI64(TILE_I64, m - ic)
-				var ia: I64 = 0
-				for ia < mc {
-					let aRow = a + (ic + ia) * aRowS + pc * aColS
-					let dstRow = packA + ia * kc
-					var pa: I64 = 0
-					for pa < kc {
-						unsafe {
-							*(dstRow + pa) = *(aRow + pa * aColS)
-						}
-						pa += 1
-					}
-					ia += 1
-				}
-				var i: I64 = 0
-				for i < mc {
-					let aR = packA + i * kc
-					let cR = c + (ic + i) * n + jc
-					var p: I64 = 0
-					for p < kc {
-						unsafe {
-							let av = *(aR + p)
-							let bBase = packB + p * nc
-							var j: I64 = 0
-							for j < nc {
-								*(cR + j) = *(cR + j) + av * *(bBase + j)
-								j += 1
-							}
-						}
-						p += 1
-					}
-					i += 1
-				}
-				ic += mc
-			}
-			pc += kc
-		}
-		jc += nc
-	}
-}
-
 /// 4-way unrolled `F64x2` FMA dot product over contiguous raw pointers.
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and `b[0..n)` with `n >= 0`.
 @NoGC
 unsafe fun DotContigF64Ptr(a: *F64, b: *F64, n: I64) -> F64 {
 	var acc0 = simd.F64x2.Zero()
@@ -400,6 +370,7 @@ unsafe fun DotContigF64Ptr(a: *F64, b: *F64, n: I64) -> F64 {
 	var acc3 = simd.F64x2.Zero()
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all 4 SIMD load pairs in-bounds.
 		unsafe {
 			acc0 = simd.F64x2.Load(a + i).Fma(simd.F64x2.Load(b + i), acc0)
 			acc1 = simd.F64x2.Load(a + i + 2).Fma(simd.F64x2.Load(b + i + 2), acc1)
@@ -409,6 +380,7 @@ unsafe fun DotContigF64Ptr(a: *F64, b: *F64, n: I64) -> F64 {
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load pair in-bounds.
 		unsafe {
 			acc0 = simd.F64x2.Load(a + i).Fma(simd.F64x2.Load(b + i), acc0)
 		}
@@ -416,6 +388,7 @@ unsafe fun DotContigF64Ptr(a: *F64, b: *F64, n: I64) -> F64 {
 	}
 	var total = (acc0 + acc1 + (acc2 + acc3)).Sum()
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar reads in-bounds.
 		unsafe {
 			total += *(a + i) * *(b + i)
 		}

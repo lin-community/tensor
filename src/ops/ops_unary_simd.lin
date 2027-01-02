@@ -1,4 +1,4 @@
-//! Zero-GC SIMD unary (`Clamp`, `Neg`, `Abs`, `Sqrt`, `Reciprocal`) and reduction kernels (`tensor.ops`).
+//! Zero-GC SIMD unary kernels (`Clamp`, `Neg`, `Abs`, `Sqrt`, `Reciprocal`) (`tensor.ops`).
 @file:NoGC
 @file:Unsafe
 
@@ -7,12 +7,14 @@ import core.simd
 
 // --- Contiguous Unary SIMD Kernels (Clamp / Neg / Abs / Sqrt / Reciprocal) ---
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun ClampF32Ptr(a: *F32, lo: F32, hi: F32, dst: *F32, n: I64) {
 	let loV = simd.F32x4.Splat(lo)
 	let hiV = simd.F32x4.Splat(hi)
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane loads and stores within `[0..n)`.
 		unsafe {
 			hiV.Min(loV.Max(simd.F32x4.Load(a + i))).Store(dst + i)
 			hiV.Min(loV.Max(simd.F32x4.Load(a + i + 4))).Store(dst + i + 4)
@@ -22,12 +24,14 @@ unsafe fun ClampF32Ptr(a: *F32, lo: F32, hi: F32, dst: *F32, n: I64) {
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store within `[0..n)`.
 		unsafe {
 			hiV.Min(loV.Max(simd.F32x4.Load(a + i))).Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			let x = *(a + i)
 			*(dst + i) = if x < lo {
@@ -42,12 +46,14 @@ unsafe fun ClampF32Ptr(a: *F32, lo: F32, hi: F32, dst: *F32, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun ClampF64Ptr(a: *F64, lo: F64, hi: F64, dst: *F64, n: I64) {
 	let loV = simd.F64x2.Splat(lo)
 	let hiV = simd.F64x2.Splat(hi)
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane loads and stores within `[0..n)`.
 		unsafe {
 			hiV.Min(loV.Max(simd.F64x2.Load(a + i))).Store(dst + i)
 			hiV.Min(loV.Max(simd.F64x2.Load(a + i + 2))).Store(dst + i + 2)
@@ -57,12 +63,14 @@ unsafe fun ClampF64Ptr(a: *F64, lo: F64, hi: F64, dst: *F64, n: I64) {
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store within `[0..n)`.
 		unsafe {
 			hiV.Min(loV.Max(simd.F64x2.Load(a + i))).Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			let x = *(a + i)
 			*(dst + i) = if x < lo {
@@ -77,25 +85,30 @@ unsafe fun ClampF64Ptr(a: *F64, lo: F64, hi: F64, dst: *F64, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun NegF32Ptr(a: *F32, dst: *F32, n: I64) {
+	let negOne = simd.F32x4.Splat(-1.0f32)
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane loads and stores within `[0..n)`.
 		unsafe {
-			(-simd.F32x4.Load(a + i)).Store(dst + i)
-			(-simd.F32x4.Load(a + i + 4)).Store(dst + i + 4)
-			(-simd.F32x4.Load(a + i + 8)).Store(dst + i + 8)
-			(-simd.F32x4.Load(a + i + 12)).Store(dst + i + 12)
+			(simd.F32x4.Load(a + i) * negOne).Store(dst + i)
+			(simd.F32x4.Load(a + i + 4) * negOne).Store(dst + i + 4)
+			(simd.F32x4.Load(a + i + 8) * negOne).Store(dst + i + 8)
+			(simd.F32x4.Load(a + i + 12) * negOne).Store(dst + i + 12)
 		}
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store within `[0..n)`.
 		unsafe {
-			(-simd.F32x4.Load(a + i)).Store(dst + i)
+			(simd.F32x4.Load(a + i) * negOne).Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = -(*(a + i))
 		}
@@ -103,25 +116,30 @@ unsafe fun NegF32Ptr(a: *F32, dst: *F32, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun NegF64Ptr(a: *F64, dst: *F64, n: I64) {
+	let negOne = simd.F64x2.Splat(-1.0)
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane loads and stores within `[0..n)`.
 		unsafe {
-			(-simd.F64x2.Load(a + i)).Store(dst + i)
-			(-simd.F64x2.Load(a + i + 2)).Store(dst + i + 2)
-			(-simd.F64x2.Load(a + i + 4)).Store(dst + i + 4)
-			(-simd.F64x2.Load(a + i + 6)).Store(dst + i + 6)
+			(simd.F64x2.Load(a + i) * negOne).Store(dst + i)
+			(simd.F64x2.Load(a + i + 2) * negOne).Store(dst + i + 2)
+			(simd.F64x2.Load(a + i + 4) * negOne).Store(dst + i + 4)
+			(simd.F64x2.Load(a + i + 6) * negOne).Store(dst + i + 6)
 		}
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store within `[0..n)`.
 		unsafe {
-			(-simd.F64x2.Load(a + i)).Store(dst + i)
+			(simd.F64x2.Load(a + i) * negOne).Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = -(*(a + i))
 		}
@@ -129,30 +147,35 @@ unsafe fun NegF64Ptr(a: *F64, dst: *F64, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun AbsF32Ptr(a: *F32, dst: *F32, n: I64) {
+	let negOne = simd.F32x4.Splat(-1.0f32)
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane loads and stores within `[0..n)`.
 		unsafe {
 			let v0 = simd.F32x4.Load(a + i)
 			let v1 = simd.F32x4.Load(a + i + 4)
 			let v2 = simd.F32x4.Load(a + i + 8)
 			let v3 = simd.F32x4.Load(a + i + 12)
-			v0.Max(-v0).Store(dst + i)
-			v1.Max(-v1).Store(dst + i + 4)
-			v2.Max(-v2).Store(dst + i + 8)
-			v3.Max(-v3).Store(dst + i + 12)
+			v0.Max(v0 * negOne).Store(dst + i)
+			v1.Max(v1 * negOne).Store(dst + i + 4)
+			v2.Max(v2 * negOne).Store(dst + i + 8)
+			v3.Max(v3 * negOne).Store(dst + i + 12)
 		}
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store within `[0..n)`.
 		unsafe {
 			let v = simd.F32x4.Load(a + i)
-			v.Max(-v).Store(dst + i)
+			v.Max(v * negOne).Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			let x = *(a + i)
 			*(dst + i) = math.Abs(x as F64) as F32
@@ -161,30 +184,35 @@ unsafe fun AbsF32Ptr(a: *F32, dst: *F32, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun AbsF64Ptr(a: *F64, dst: *F64, n: I64) {
+	let negOne = simd.F64x2.Splat(-1.0)
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane loads and stores within `[0..n)`.
 		unsafe {
 			let v0 = simd.F64x2.Load(a + i)
 			let v1 = simd.F64x2.Load(a + i + 2)
 			let v2 = simd.F64x2.Load(a + i + 4)
 			let v3 = simd.F64x2.Load(a + i + 6)
-			v0.Max(-v0).Store(dst + i)
-			v1.Max(-v1).Store(dst + i + 2)
-			v2.Max(-v2).Store(dst + i + 4)
-			v3.Max(-v3).Store(dst + i + 6)
+			v0.Max(v0 * negOne).Store(dst + i)
+			v1.Max(v1 * negOne).Store(dst + i + 2)
+			v2.Max(v2 * negOne).Store(dst + i + 4)
+			v3.Max(v3 * negOne).Store(dst + i + 6)
 		}
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store within `[0..n)`.
 		unsafe {
 			let v = simd.F64x2.Load(a + i)
-			v.Max(-v).Store(dst + i)
+			v.Max(v * negOne).Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = math.Abs(*(a + i))
 		}
@@ -192,10 +220,12 @@ unsafe fun AbsF64Ptr(a: *F64, dst: *F64, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun SqrtF32Ptr(a: *F32, dst: *F32, n: I64) {
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane loads and stores within `[0..n)`.
 		unsafe {
 			simd.F32x4.Load(a + i).Sqrt().Store(dst + i)
 			simd.F32x4.Load(a + i + 4).Sqrt().Store(dst + i + 4)
@@ -205,12 +235,14 @@ unsafe fun SqrtF32Ptr(a: *F32, dst: *F32, n: I64) {
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store within `[0..n)`.
 		unsafe {
 			simd.F32x4.Load(a + i).Sqrt().Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = math.SqrtF32(*(a + i))
 		}
@@ -218,10 +250,12 @@ unsafe fun SqrtF32Ptr(a: *F32, dst: *F32, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun SqrtF64Ptr(a: *F64, dst: *F64, n: I64) {
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane loads and stores within `[0..n)`.
 		unsafe {
 			simd.F64x2.Load(a + i).Sqrt().Store(dst + i)
 			simd.F64x2.Load(a + i + 2).Sqrt().Store(dst + i + 2)
@@ -231,12 +265,14 @@ unsafe fun SqrtF64Ptr(a: *F64, dst: *F64, n: I64) {
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store within `[0..n)`.
 		unsafe {
 			simd.F64x2.Load(a + i).Sqrt().Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = math.Sqrt(*(a + i))
 		}
@@ -244,11 +280,13 @@ unsafe fun SqrtF64Ptr(a: *F64, dst: *F64, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun ReciprocalF32Ptr(a: *F32, dst: *F32, n: I64) {
 	let ones = simd.F32x4.Splat(1.0f32)
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane loads and stores within `[0..n)`.
 		unsafe {
 			(ones / simd.F32x4.Load(a + i)).Store(dst + i)
 			(ones / simd.F32x4.Load(a + i + 4)).Store(dst + i + 4)
@@ -258,12 +296,14 @@ unsafe fun ReciprocalF32Ptr(a: *F32, dst: *F32, n: I64) {
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store within `[0..n)`.
 		unsafe {
 			(ones / simd.F32x4.Load(a + i)).Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = 1.0f32 / *(a + i)
 		}
@@ -271,11 +311,13 @@ unsafe fun ReciprocalF32Ptr(a: *F32, dst: *F32, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun ReciprocalF64Ptr(a: *F64, dst: *F64, n: I64) {
 	let ones = simd.F64x2.Splat(1.0)
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane loads and stores within `[0..n)`.
 		unsafe {
 			(ones / simd.F64x2.Load(a + i)).Store(dst + i)
 			(ones / simd.F64x2.Load(a + i + 2)).Store(dst + i + 2)
@@ -285,87 +327,17 @@ unsafe fun ReciprocalF64Ptr(a: *F64, dst: *F64, n: I64) {
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store within `[0..n)`.
 		unsafe {
 			(ones / simd.F64x2.Load(a + i)).Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			*(dst + i) = 1.0 / *(a + i)
 		}
 		i += 1
 	}
-}
-
-// --- Contiguous Reduction SIMD Kernels (Sum / Max / Min) ---
-
-@NoGC
-unsafe fun SumContigF32Ptr(a: *F32, n: I64) -> F64 {
-	var total: F64 = 0.0
-	var i: I64 = 0
-	for i + 16 <= n {
-		let chunkEnd = math.MinI64(i + 256, n - (n - i) % 16)
-		var acc0 = simd.F32x4.Zero()
-		var acc1 = simd.F32x4.Zero()
-		var acc2 = simd.F32x4.Zero()
-		var acc3 = simd.F32x4.Zero()
-		for i < chunkEnd {
-			unsafe {
-				acc0 = acc0 + simd.F32x4.Load(a + i)
-				acc1 = acc1 + simd.F32x4.Load(a + i + 4)
-				acc2 = acc2 + simd.F32x4.Load(a + i + 8)
-				acc3 = acc3 + simd.F32x4.Load(a + i + 12)
-			}
-			i += 16
-		}
-		total += (acc0 + acc1 + (acc2 + acc3)).Sum() as F64
-	}
-	var tailAcc = simd.F32x4.Zero()
-	for i + 4 <= n {
-		unsafe {
-			tailAcc = tailAcc + simd.F32x4.Load(a + i)
-		}
-		i += 4
-	}
-	total += tailAcc.Sum() as F64
-	for i < n {
-		unsafe {
-			total += *(a + i) as F64
-		}
-		i += 1
-	}
-	total
-}
-
-@NoGC
-unsafe fun SumContigF64Ptr(a: *F64, n: I64) -> F64 {
-	var acc0 = simd.F64x2.Zero()
-	var acc1 = simd.F64x2.Zero()
-	var acc2 = simd.F64x2.Zero()
-	var acc3 = simd.F64x2.Zero()
-	var i: I64 = 0
-	for i + 8 <= n {
-		unsafe {
-			acc0 = acc0 + simd.F64x2.Load(a + i)
-			acc1 = acc1 + simd.F64x2.Load(a + i + 2)
-			acc2 = acc2 + simd.F64x2.Load(a + i + 4)
-			acc3 = acc3 + simd.F64x2.Load(a + i + 6)
-		}
-		i += 8
-	}
-	for i + 2 <= n {
-		unsafe {
-			acc0 = acc0 + simd.F64x2.Load(a + i)
-		}
-		i += 2
-	}
-	var total = (acc0 + acc1 + (acc2 + acc3)).Sum()
-	for i < n {
-		unsafe {
-			total += *(a + i)
-		}
-		i += 1
-	}
-	total
 }

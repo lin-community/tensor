@@ -3,11 +3,13 @@
 import core.mem
 import core.simd
 
+// SAFETY: Caller guarantees `dst` is a valid pinned writable buffer of at least `n >= 0` `F32` elements.
 @NoGC
 unsafe fun FillF32Ptr(dst: *F32, n: I64, val: F32) {
 	let v = simd.F32x4.Splat(val)
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane stores inside `dst[0..n)`.
 		unsafe {
 			v.Store(dst + i)
 			v.Store(dst + i + 4)
@@ -17,12 +19,14 @@ unsafe fun FillF32Ptr(dst: *F32, n: I64, val: F32) {
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane store inside `dst[0..n)`.
 		unsafe {
 			v.Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar store inside `dst[0..n)`.
 		unsafe {
 			*(dst + i) = val
 		}
@@ -30,11 +34,13 @@ unsafe fun FillF32Ptr(dst: *F32, n: I64, val: F32) {
 	}
 }
 
+// SAFETY: Caller guarantees `dst` is a valid pinned writable buffer of at least `n >= 0` `F64` elements.
 @NoGC
 unsafe fun FillF64Ptr(dst: *F64, n: I64, val: F64) {
 	let v = simd.F64x2.Splat(val)
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane stores inside `dst[0..n)`.
 		unsafe {
 			v.Store(dst + i)
 			v.Store(dst + i + 2)
@@ -44,12 +50,14 @@ unsafe fun FillF64Ptr(dst: *F64, n: I64, val: F64) {
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane store inside `dst[0..n)`.
 		unsafe {
 			v.Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar store inside `dst[0..n)`.
 		unsafe {
 			*(dst + i) = val
 		}
@@ -57,10 +65,12 @@ unsafe fun FillF64Ptr(dst: *F64, n: I64, val: F64) {
 	}
 }
 
+// SAFETY: Caller guarantees `dst` is a valid pinned writable buffer of at least `n >= 0` `I64` elements.
 @NoGC
 unsafe fun FillI64Ptr(dst: *I64, n: I64, val: I64) {
 	var i: I64 = 0
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps all four scalar stores inside `dst[0..n)`.
 		unsafe {
 			*(dst + i) = val
 			*(dst + i + 1) = val
@@ -70,6 +80,7 @@ unsafe fun FillI64Ptr(dst: *I64, n: I64, val: I64) {
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar store inside `dst[0..n)`.
 		unsafe {
 			*(dst + i) = val
 		}
@@ -78,9 +89,11 @@ unsafe fun FillI64Ptr(dst: *I64, n: I64, val: I64) {
 }
 
 /// Allocates a `List[F32]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
+// SAFETY: Caller guarantees `n >= 0` and initializes all `n` elements of the returned `List[F32]` before reading.
 pub unsafe fun AllocF32Uninit(n: I64) -> List[F32] {
 	let xs = List[F32].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` allocated capacity >= `n`; `F32` is plain numeric data initialized by caller.
 		unsafe {
 			xs.SetLen(n)
 		}
@@ -89,9 +102,11 @@ pub unsafe fun AllocF32Uninit(n: I64) -> List[F32] {
 }
 
 /// Allocates a `List[F64]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
+// SAFETY: Caller guarantees `n >= 0` and initializes all `n` elements of the returned `List[F64]` before reading.
 pub unsafe fun AllocF64Uninit(n: I64) -> List[F64] {
 	let xs = List[F64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` allocated capacity >= `n`; `F64` is plain numeric data initialized by caller.
 		unsafe {
 			xs.SetLen(n)
 		}
@@ -100,9 +115,11 @@ pub unsafe fun AllocF64Uninit(n: I64) -> List[F64] {
 }
 
 /// Allocates a `List[I64]` of length `n` with uninitialized numeric elements (caller must overwrite all `n` elements).
+// SAFETY: Caller guarantees `n >= 0` and initializes all `n` elements of the returned `List[I64]` before reading.
 pub unsafe fun AllocI64Uninit(n: I64) -> List[I64] {
 	let xs = List[I64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` allocated capacity >= `n`; `I64` is plain numeric data initialized by caller.
 		unsafe {
 			xs.SetLen(n)
 		}
@@ -111,9 +128,11 @@ pub unsafe fun AllocI64Uninit(n: I64) -> List[I64] {
 }
 
 /// Allocates a `List[U8]` of length `n` with uninitialized byte elements (caller must overwrite all `n` elements).
+// SAFETY: Caller guarantees `n >= 0` and initializes all `n` elements of the returned `List[U8]` before reading.
 pub unsafe fun AllocU8Uninit(n: I64) -> List[U8] {
 	let xs = List[U8].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` allocated capacity >= `n`; `U8` is plain byte data initialized by caller.
 		unsafe {
 			xs.SetLen(n)
 		}
@@ -125,10 +144,12 @@ pub unsafe fun AllocU8Uninit(n: I64) -> List[U8] {
 pub fun AllocF32Zeros(n: I64) -> List[F32] {
 	let xs = List[F32].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n * 4` bytes are immediately zeroed below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` (`n * 4` writable bytes) for `mem.Zero`.
 			unsafe {
 				mem.Zero(xs.AsPtr() as *U8, n * 4)
 			}
@@ -141,10 +162,12 @@ pub fun AllocF32Zeros(n: I64) -> List[F32] {
 pub fun AllocF64Zeros(n: I64) -> List[F64] {
 	let xs = List[F64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n * 8` bytes are immediately zeroed below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` (`n * 8` writable bytes) for `mem.Zero`.
 			unsafe {
 				mem.Zero(xs.AsPtr() as *U8, n * 8)
 			}
@@ -157,10 +180,12 @@ pub fun AllocF64Zeros(n: I64) -> List[F64] {
 pub fun AllocI64Zeros(n: I64) -> List[I64] {
 	let xs = List[I64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n * 8` bytes are immediately zeroed below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` (`n * 8` writable bytes) for `mem.Zero`.
 			unsafe {
 				mem.Zero(xs.AsPtr() as *U8, n * 8)
 			}
@@ -173,10 +198,12 @@ pub fun AllocI64Zeros(n: I64) -> List[I64] {
 pub fun AllocU8Zeros(n: I64) -> List[U8] {
 	let xs = List[U8].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n` bytes are immediately zeroed below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` (`n` writable bytes) for `mem.Zero`.
 			unsafe {
 				mem.Zero(xs.AsPtr(), n)
 			}
@@ -192,10 +219,12 @@ pub fun AllocF32Filled(n: I64, val: F32) -> List[F32] {
 	}
 	let xs = List[F32].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n` elements are immediately filled below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` valid `F32` slots for `FillF32Ptr`.
 			unsafe {
 				FillF32Ptr(xs.AsPtr(), n, val)
 			}
@@ -211,10 +240,12 @@ pub fun AllocF64Filled(n: I64, val: F64) -> List[F64] {
 	}
 	let xs = List[F64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n` elements are immediately filled below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` valid `F64` slots for `FillF64Ptr`.
 			unsafe {
 				FillF64Ptr(xs.AsPtr(), n, val)
 			}
@@ -230,10 +261,12 @@ pub fun AllocI64Filled(n: I64, val: I64) -> List[I64] {
 	}
 	let xs = List[I64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n` elements are immediately filled below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` valid `I64` slots for `FillI64Ptr`.
 			unsafe {
 				FillI64Ptr(xs.AsPtr(), n, val)
 			}
@@ -246,10 +279,12 @@ pub fun AllocI64Filled(n: I64, val: I64) -> List[I64] {
 pub fun AllocU8Filled(n: I64, val: U8) -> List[U8] {
 	let xs = List[U8].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `WithCapacity(n)` ensures capacity >= `n`; all `n` bytes are immediately filled below.
 		unsafe {
 			xs.SetLen(n)
 		}
 		fixed (xs) {
+			// SAFETY: `xs` is pinned with length `n` writable bytes for `mem.Set`.
 			unsafe {
 				mem.Set(xs.AsPtr(), val, n)
 			}

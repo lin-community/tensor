@@ -1,0 +1,350 @@
+//! Zero-GC SIMD extrema and ArgMax reduction kernels (`Max`, `Min`, `ArgMax`) (`tensor.ops`).
+@file:NoGC
+@file:Unsafe
+
+import core.math
+import core.simd
+
+// --- Contiguous Max / Min Kernels (NaN-propagating) ---
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` with `n >= 1`.
+@NoGC
+unsafe fun MaxContigF32Ptr(a: *F32, n: I64) -> F32 {
+	// SAFETY: `n >= 1` guarantees `a[0]` is valid.
+	var best: F32 = unsafe { *a }
+	var i: I64 = 0
+	var nanGuard = simd.F32x4.Zero()
+	if n >= 8 {
+		// SAFETY: `n >= 8` guarantees `a[0..8)` is valid for initial SIMD loads.
+		var m0 = unsafe { simd.F32x4.Load(a) }
+		// SAFETY: `n >= 8` guarantees `a[4..8)` is valid.
+		var m1 = unsafe { simd.F32x4.Load(a + 4) }
+		nanGuard = m0 + m1
+		i = 8
+		for i + 8 <= n {
+			// SAFETY: Loop guard `i + 8 <= n` keeps both 4-lane loads within `[0..n)`.
+			unsafe {
+				let v0 = simd.F32x4.Load(a + i)
+				let v1 = simd.F32x4.Load(a + i + 4)
+				m0 = m0.Max(v0)
+				m1 = m1.Max(v1)
+				nanGuard = nanGuard + v0 + v1
+			}
+			i += 8
+		}
+		if math.IsNaN(nanGuard.Sum() as F64) {
+			i = 1
+			for i < n {
+				// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+				unsafe {
+					let v = *(a + i)
+					if math.IsNaN(v as F64) || v > best {
+						best = v
+					}
+				}
+				i += 1
+			}
+			return best
+		}
+		let m = m0.Max(m1)
+		let x01 = if m.x0 > m.x1 { m.x0 } else { m.x1 }
+		let x23 = if m.x2 > m.x3 { m.x2 } else { m.x3 }
+		best = if x01 > x23 { x01 } else { x23 }
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+		unsafe {
+			let v = *(a + i)
+			if math.IsNaN(v as F64) || v > best {
+				best = v
+			}
+		}
+		i += 1
+	}
+	best
+}
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` with `n >= 1`.
+@NoGC
+unsafe fun MaxContigF64Ptr(a: *F64, n: I64) -> F64 {
+	// SAFETY: `n >= 1` guarantees `a[0]` is valid.
+	var best: F64 = unsafe { *a }
+	var i: I64 = 0
+	var nanGuard = simd.F64x2.Zero()
+	if n >= 4 {
+		// SAFETY: `n >= 4` guarantees `a[0..4)` is valid for initial SIMD loads.
+		var m0 = unsafe { simd.F64x2.Load(a) }
+		// SAFETY: `n >= 4` guarantees `a[2..4)` is valid.
+		var m1 = unsafe { simd.F64x2.Load(a + 2) }
+		nanGuard = m0 + m1
+		i = 4
+		for i + 4 <= n {
+			// SAFETY: Loop guard `i + 4 <= n` keeps both 2-lane loads within `[0..n)`.
+			unsafe {
+				let v0 = simd.F64x2.Load(a + i)
+				let v1 = simd.F64x2.Load(a + i + 2)
+				m0 = m0.Max(v0)
+				m1 = m1.Max(v1)
+				nanGuard = nanGuard + v0 + v1
+			}
+			i += 4
+		}
+		if math.IsNaN(nanGuard.Sum()) {
+			i = 1
+			for i < n {
+				// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+				unsafe {
+					let v = *(a + i)
+					if math.IsNaN(v) || v > best {
+						best = v
+					}
+				}
+				i += 1
+			}
+			return best
+		}
+		let m = m0.Max(m1)
+		best = if m.x0 > m.x1 { m.x0 } else { m.x1 }
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+		unsafe {
+			let v = *(a + i)
+			if math.IsNaN(v) || v > best {
+				best = v
+			}
+		}
+		i += 1
+	}
+	best
+}
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` with `n >= 1`.
+@NoGC
+unsafe fun MinContigF32Ptr(a: *F32, n: I64) -> F32 {
+	// SAFETY: `n >= 1` guarantees `a[0]` is valid.
+	var best: F32 = unsafe { *a }
+	var i: I64 = 0
+	var nanGuard = simd.F32x4.Zero()
+	if n >= 8 {
+		// SAFETY: `n >= 8` guarantees `a[0..8)` is valid for initial SIMD loads.
+		var m0 = unsafe { simd.F32x4.Load(a) }
+		// SAFETY: `n >= 8` guarantees `a[4..8)` is valid.
+		var m1 = unsafe { simd.F32x4.Load(a + 4) }
+		nanGuard = m0 + m1
+		i = 8
+		for i + 8 <= n {
+			// SAFETY: Loop guard `i + 8 <= n` keeps both 4-lane loads within `[0..n)`.
+			unsafe {
+				let v0 = simd.F32x4.Load(a + i)
+				let v1 = simd.F32x4.Load(a + i + 4)
+				m0 = m0.Min(v0)
+				m1 = m1.Min(v1)
+				nanGuard = nanGuard + v0 + v1
+			}
+			i += 8
+		}
+		if math.IsNaN(nanGuard.Sum() as F64) {
+			i = 1
+			for i < n {
+				// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+				unsafe {
+					let v = *(a + i)
+					if math.IsNaN(v as F64) || v < best {
+						best = v
+					}
+				}
+				i += 1
+			}
+			return best
+		}
+		let m = m0.Min(m1)
+		let x01 = if m.x0 < m.x1 { m.x0 } else { m.x1 }
+		let x23 = if m.x2 < m.x3 { m.x2 } else { m.x3 }
+		best = if x01 < x23 { x01 } else { x23 }
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+		unsafe {
+			let v = *(a + i)
+			if math.IsNaN(v as F64) || v < best {
+				best = v
+			}
+		}
+		i += 1
+	}
+	best
+}
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` with `n >= 1`.
+@NoGC
+unsafe fun MinContigF64Ptr(a: *F64, n: I64) -> F64 {
+	// SAFETY: `n >= 1` guarantees `a[0]` is valid.
+	var best: F64 = unsafe { *a }
+	var i: I64 = 0
+	var nanGuard = simd.F64x2.Zero()
+	if n >= 4 {
+		// SAFETY: `n >= 4` guarantees `a[0..4)` is valid for initial SIMD loads.
+		var m0 = unsafe { simd.F64x2.Load(a) }
+		// SAFETY: `n >= 4` guarantees `a[2..4)` is valid.
+		var m1 = unsafe { simd.F64x2.Load(a + 2) }
+		nanGuard = m0 + m1
+		i = 4
+		for i + 4 <= n {
+			// SAFETY: Loop guard `i + 4 <= n` keeps both 2-lane loads within `[0..n)`.
+			unsafe {
+				let v0 = simd.F64x2.Load(a + i)
+				let v1 = simd.F64x2.Load(a + i + 2)
+				m0 = m0.Min(v0)
+				m1 = m1.Min(v1)
+				nanGuard = nanGuard + v0 + v1
+			}
+			i += 4
+		}
+		if math.IsNaN(nanGuard.Sum()) {
+			i = 1
+			for i < n {
+				// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+				unsafe {
+					let v = *(a + i)
+					if math.IsNaN(v) || v < best {
+						best = v
+					}
+				}
+				i += 1
+			}
+			return best
+		}
+		let m = m0.Min(m1)
+		best = if m.x0 < m.x1 { m.x0 } else { m.x1 }
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+		unsafe {
+			let v = *(a + i)
+			if math.IsNaN(v) || v < best {
+				best = v
+			}
+		}
+		i += 1
+	}
+	best
+}
+
+// --- Contiguous ArgMax Kernels ---
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` with `n >= 1`.
+@NoGC
+unsafe fun ArgMaxContigF32Ptr(a: *F32, n: I64) -> I64 {
+	// SAFETY: `n >= 1` guarantees `a[0]` is valid.
+	var best: F32 = unsafe { *a }
+	var bestIdx: I64 = 0
+	var i: I64 = 1
+	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps both 4-lane loads within `[0..n)`.
+		unsafe {
+			let v0 = simd.F32x4.Load(a + i)
+			let v1 = simd.F32x4.Load(a + i + 4)
+			let m = v0.Max(v1)
+			let x01 = if m.x0 > m.x1 { m.x0 } else { m.x1 }
+			let x23 = if m.x2 > m.x3 { m.x2 } else { m.x3 }
+			let cm = if x01 > x23 { x01 } else { x23 }
+			if cm > best {
+				if v0.x0 > best {
+					best = v0.x0
+					bestIdx = i
+				}
+				if v0.x1 > best {
+					best = v0.x1
+					bestIdx = i + 1
+				}
+				if v0.x2 > best {
+					best = v0.x2
+					bestIdx = i + 2
+				}
+				if v0.x3 > best {
+					best = v0.x3
+					bestIdx = i + 3
+				}
+				if v1.x0 > best {
+					best = v1.x0
+					bestIdx = i + 4
+				}
+				if v1.x1 > best {
+					best = v1.x1
+					bestIdx = i + 5
+				}
+				if v1.x2 > best {
+					best = v1.x2
+					bestIdx = i + 6
+				}
+				if v1.x3 > best {
+					best = v1.x3
+					bestIdx = i + 7
+				}
+			}
+		}
+		i += 8
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+		unsafe {
+			let v = *(a + i)
+			if v > best {
+				best = v
+				bestIdx = i
+			}
+		}
+		i += 1
+	}
+	bestIdx
+}
+
+// SAFETY: Caller guarantees pinned valid readable `a[0..n)` with `n >= 1`.
+@NoGC
+unsafe fun ArgMaxContigF64Ptr(a: *F64, n: I64) -> I64 {
+	// SAFETY: `n >= 1` guarantees `a[0]` is valid.
+	var best: F64 = unsafe { *a }
+	var bestIdx: I64 = 0
+	var i: I64 = 1
+	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps both 2-lane loads within `[0..n)`.
+		unsafe {
+			let v0 = simd.F64x2.Load(a + i)
+			let v1 = simd.F64x2.Load(a + i + 2)
+			let m = v0.Max(v1)
+			let cm = if m.x0 > m.x1 { m.x0 } else { m.x1 }
+			if cm > best {
+				if v0.x0 > best {
+					best = v0.x0
+					bestIdx = i
+				}
+				if v0.x1 > best {
+					best = v0.x1
+					bestIdx = i + 1
+				}
+				if v1.x0 > best {
+					best = v1.x0
+					bestIdx = i + 2
+				}
+				if v1.x1 > best {
+					best = v1.x1
+					bestIdx = i + 3
+				}
+			}
+		}
+		i += 4
+	}
+	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
+		unsafe {
+			let v = *(a + i)
+			if v > best {
+				best = v
+				bestIdx = i
+			}
+		}
+		i += 1
+	}
+	bestIdx
+}

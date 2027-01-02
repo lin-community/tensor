@@ -1,0 +1,233 @@
+//! Global reduction operations (`SumAll`, `MeanAll`, `MaxAll`, `MinAll`, `ArgMaxAll`, `VarAll`) (`tensor.ops`).
+
+import core.math
+import tensor.core
+
+/// Global sum over all elements as `F64`.
+pub fun SumAll(t: core.Tensor) -> F64 {
+	let c = t.Contiguous()
+	let n = c.NumEl()
+	if n == 0 {
+		return 0.0
+	}
+	let st = c.RawStorage()
+	match st {
+		.F32(xs) => {
+			var acc: F64 = 0.0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and length `n`.
+				unsafe {
+					acc = SumContigF32Ptr(xs.AsPtr(), n)
+				}
+			}
+			acc
+		}
+		.F64(xs) => {
+			var acc: F64 = 0.0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and length `n`.
+				unsafe {
+					acc = SumContigF64Ptr(xs.AsPtr(), n)
+				}
+			}
+			acc
+		}
+		_ => {
+			var acc: F64 = 0.0
+			var i: I64 = 0
+			for i < n {
+				acc += st.GetAsF64(i)
+				i += 1
+			}
+			acc
+		}
+	}
+}
+
+/// Global arithmetic mean over all elements as `F64`.
+pub fun MeanAll(t: core.Tensor) -> F64 ! core.TensorError {
+	let n = t.NumEl()
+	if n == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute MeanAll on empty tensor"))
+	}
+	.Ok(SumAll(t) / n as F64)
+}
+
+/// Global maximum over all elements as `F64`.
+pub fun MaxAll(t: core.Tensor) -> F64 ! core.TensorError {
+	let c = t.Contiguous()
+	let n = c.NumEl()
+	if n == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute MaxAll on empty tensor"))
+	}
+	let st = c.RawStorage()
+	match st {
+		.F32(xs) => {
+			var best: F32 = 0.0f32
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and `n >= 1`.
+				unsafe {
+					best = MaxContigF32Ptr(xs.AsPtr(), n)
+				}
+			}
+			return .Ok(best as F64)
+		}
+		.F64(xs) => {
+			var best: F64 = 0.0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and `n >= 1`.
+				unsafe {
+					best = MaxContigF64Ptr(xs.AsPtr(), n)
+				}
+			}
+			return .Ok(best)
+		}
+		_ => {}
+	}
+	var best = st.GetAsF64(0)
+	var i: I64 = 1
+	for i < n {
+		let v = st.GetAsF64(i)
+		if math.IsNaN(v) || v > best {
+			best = v
+		}
+		i += 1
+	}
+	.Ok(best)
+}
+
+/// Global minimum over all elements as `F64`.
+pub fun MinAll(t: core.Tensor) -> F64 ! core.TensorError {
+	let c = t.Contiguous()
+	let n = c.NumEl()
+	if n == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute MinAll on empty tensor"))
+	}
+	let st = c.RawStorage()
+	match st {
+		.F32(xs) => {
+			var best: F32 = 0.0f32
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and `n >= 1`.
+				unsafe {
+					best = MinContigF32Ptr(xs.AsPtr(), n)
+				}
+			}
+			return .Ok(best as F64)
+		}
+		.F64(xs) => {
+			var best: F64 = 0.0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and `n >= 1`.
+				unsafe {
+					best = MinContigF64Ptr(xs.AsPtr(), n)
+				}
+			}
+			return .Ok(best)
+		}
+		_ => {}
+	}
+	var best = st.GetAsF64(0)
+	var i: I64 = 1
+	for i < n {
+		let v = st.GetAsF64(i)
+		if math.IsNaN(v) || v < best {
+			best = v
+		}
+		i += 1
+	}
+	.Ok(best)
+}
+
+/// Global argmax (flat C-order index) over all elements.
+pub fun ArgMaxAll(t: core.Tensor) -> I64 ! core.TensorError {
+	let c = t.Contiguous()
+	let n = c.NumEl()
+	if n == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute ArgMaxAll on empty tensor"))
+	}
+	let st = c.RawStorage()
+	match st {
+		.F32(xs) => {
+			var bestIdx: I64 = 0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and `n >= 1`.
+				unsafe {
+					bestIdx = ArgMaxContigF32Ptr(xs.AsPtr(), n)
+				}
+			}
+			return .Ok(bestIdx)
+		}
+		.F64(xs) => {
+			var bestIdx: I64 = 0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0 and `n >= 1`.
+				unsafe {
+					bestIdx = ArgMaxContigF64Ptr(xs.AsPtr(), n)
+				}
+			}
+			return .Ok(bestIdx)
+		}
+		_ => {}
+	}
+	var bestIdx: I64 = 0
+	var best = st.GetAsF64(0)
+	var i: I64 = 1
+	for i < n {
+		let v = st.GetAsF64(i)
+		if v > best {
+			best = v
+			bestIdx = i
+		}
+		i += 1
+	}
+	.Ok(bestIdx)
+}
+
+/// Global variance over all elements using shifted two-pass SIMD / Welford algorithm.
+pub fun VarAll(t: core.Tensor, unbiased: Bool) -> F64 ! core.TensorError {
+	let c = t.Contiguous()
+	let n = c.NumEl()
+	if n == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "cannot compute VarAll on empty tensor"))
+	}
+	if unbiased && n <= 1 {
+		return .Err(core.TensorError.New(.NumericError, "unbiased VarAll requires at least 2 elements"))
+	}
+	let denom = if unbiased { (n - 1) as F64 } else { n as F64 }
+	let st = c.RawStorage()
+	match st {
+		.F32(xs) => {
+			var v: F64 = 0.0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0, `n >= 1`, and `denom > 0.0`.
+				unsafe {
+					v = VarContigF32Ptr(xs.AsPtr(), n, denom)
+				}
+			}
+			return .Ok(v)
+		}
+		.F64(xs) => {
+			var v: F64 = 0.0
+			fixed (xs) {
+				// SAFETY: `xs` is pinned; `c` is contiguous with offset 0, `n >= 1`, and `denom > 0.0`.
+				unsafe {
+					v = VarContigF64Ptr(xs.AsPtr(), n, denom)
+				}
+			}
+			return .Ok(v)
+		}
+		_ => {}
+	}
+	var mean: F64 = 0.0
+	var m2: F64 = 0.0
+	var i: I64 = 0
+	for i < n {
+		let x = st.GetAsF64(i)
+		let delta = x - mean
+		mean += delta / (i + 1) as F64
+		m2 += delta * (x - mean)
+		i += 1
+	}
+	.Ok(m2 / denom)
+}

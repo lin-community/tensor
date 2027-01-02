@@ -1,0 +1,144 @@
+//! Typed backing storage (`Storage`), bounds validation, and N-D odometer stepping (`tensor.core`).
+
+/// Shared typed backing storage for one or more `Tensor` views.
+/// Because `List[T]` is reference-counted/GC-managed in Lin, slicing, transposing,
+/// permuting, reshaping, squeezing, unsqueezing, and broadcasting share the same
+/// underlying buffer with zero data copies.
+pub enum Storage {
+	F32(List[F32])
+	F64(List[F64])
+	I64(List[I64])
+	U8(List[U8])
+}
+
+def Storage {
+	/// Returns the `DType` stored in this buffer.
+	pub fun DType(self) -> DType {
+		match self {
+			.F32(_) => .F32
+			.F64(_) => .F64
+			.I64(_) => .I64
+			.U8(_) => .U8
+		}
+	}
+
+	/// Returns the total number of scalar elements in this backing buffer.
+	pub fun Len(self) -> I64 {
+		match self {
+			.F32(xs) => xs.Len()
+			.F64(xs) => xs.Len()
+			.I64(xs) => xs.Len()
+			.U8(xs) => xs.Len()
+		}
+	}
+
+	/// Allocates a zero-initialized backing buffer of `n` elements for `dtype`.
+	pub fun Zeros(dtype: DType, n: I64) -> Storage {
+		match dtype {
+			.F32 => Storage.F32(AllocF32Zeros(n))
+			.F64 => Storage.F64(AllocF64Zeros(n))
+			.I64 => Storage.I64(AllocI64Zeros(n))
+			.U8 => Storage.U8(AllocU8Zeros(n))
+		}
+	}
+
+	/// Allocates a buffer of `n` elements filled with `val` cast to `dtype`.
+	pub fun FullF64(dtype: DType, n: I64, val: F64) -> Storage {
+		match dtype {
+			.F32 => Storage.F32(AllocF32Filled(n, val as F32))
+			.F64 => Storage.F64(AllocF64Filled(n, val))
+			.I64 => Storage.I64(AllocI64Filled(n, val as I64))
+			.U8 => Storage.U8(AllocU8Filled(n, val as U8))
+		}
+	}
+
+	/// Reads element `idx` converted to `F64`.
+	pub fun GetAsF64(self, idx: I64) -> F64 {
+		match self {
+			.F32(xs) => xs[idx] as F64
+			.F64(xs) => xs[idx]
+			.I64(xs) => xs[idx] as F64
+			.U8(xs) => xs[idx] as F64
+		}
+	}
+
+	/// Writes `val` cast to the storage's dtype at physical index `idx`.
+	pub fun SetFromF64(self, idx: I64, val: F64) {
+		match self {
+			.F32(xs) => xs[idx] = val as F32
+			.F64(xs) => xs[idx] = val
+			.I64(xs) => xs[idx] = val as I64
+			.U8(xs) => xs[idx] = val as U8
+		}
+	}
+}
+
+/// Validates that every coordinate reachable by `(shape, strides, offset)` stays within `[0, storageLen)`.
+fun ValidateStorageBounds(shape: Shape, strides: Strides, offset: I64, storageLen: I64) -> Unit ! TensorError {
+	let n = try NumEl(shape)
+	if shape.Len() != strides.Len() {
+		return .Err(TensorError.New(.InvalidShape, "shape and strides rank mismatch"))
+	}
+	if offset < 0 || offset > storageLen {
+		return .Err(TensorError.New(.IndexOutOfBounds, "tensor offset out of storage bounds"))
+	}
+	if n == 0 {
+		return .Ok(.())
+	}
+	if offset >= storageLen {
+		return .Err(TensorError.New(.IndexOutOfBounds, "non-empty tensor offset exceeds storage length"))
+	}
+	var minIdx = offset
+	var maxIdx = offset
+	let rank = shape.Len()
+	var i: I64 = 0
+	for i < rank {
+		let d = shape[i]
+		if d > 1 {
+			let s = strides[i]
+			let span = match (d - 1).CheckedMul(s) {
+				.Some(v) => v
+				.None => return .Err(TensorError.New(.Overflow, "stride span overflows I64"))
+			}
+			if span >= 0 {
+				match maxIdx.CheckedAdd(span) {
+					.Some(v) => maxIdx = v
+					.None => return .Err(TensorError.New(.Overflow, "maximum storage index overflows I64"))
+				}
+			} else {
+				match minIdx.CheckedAdd(span) {
+					.Some(v) => minIdx = v
+					.None => return .Err(TensorError.New(.Overflow, "minimum storage index underflows I64"))
+				}
+			}
+		}
+		i += 1
+	}
+	if minIdx < 0 || maxIdx >= storageLen {
+		return .Err(TensorError.New(.IndexOutOfBounds, "strided tensor view exceeds backing storage"))
+	}
+	.Ok(.())
+}
+
+/// Helper to increment an N-D odometer `coords` and update `curOffset` in O(1) amortized time.
+/// Returns `.None` when iteration has finished.
+pub fun StepOdometer(shape: Shape, strides: Strides, coords: List[I64], curOffset: I64) -> ?I64 {
+	let rank = shape.Len()
+	if rank == 0 {
+		return .None
+	}
+	var off = curOffset
+	var axis = rank - 1
+	for axis >= 0 {
+		let next = coords[axis] + 1
+		if next < shape[axis] {
+			coords[axis] = next
+			off += strides[axis]
+			return .Some(off)
+		}
+		off -= coords[axis] * strides[axis]
+		coords[axis] = 0
+		axis -= 1
+	}
+	.None
+}

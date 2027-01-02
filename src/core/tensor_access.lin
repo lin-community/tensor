@@ -1,0 +1,228 @@
+//! `Tensor` metadata accessors and indexed element read/write methods (`tensor.core`).
+
+def Tensor {
+	// --- Metadata Accessors ---
+
+	/// Returns the element `DType`.
+	pub fun DType(self) -> DType {
+		self.dtype
+	}
+
+	/// Returns a defensive copy of the tensor's `Shape`.
+	pub fun Shape(self) -> Shape {
+		CloneI64List(self.shape)
+	}
+
+	/// Returns a defensive copy of the tensor's `Strides` (in element units).
+	pub fun Strides(self) -> Strides {
+		CloneI64List(self.strides)
+	}
+
+	/// Returns the physical starting offset (in element units) within backing storage.
+	pub fun Offset(self) -> I64 {
+		self.offset
+	}
+
+	/// Returns the rank (number of dimensions) of the tensor.
+	pub fun Rank(self) -> I64 {
+		self.shape.Len()
+	}
+
+	/// Returns the size of dimension `axis` (supports negative axes).
+	pub fun Dim(self, axis: I64) -> I64 ! TensorError {
+		let a = try NormalizeAxis(axis, self.shape.Len())
+		.Ok(self.shape[a])
+	}
+
+	/// Returns the total number of logical elements.
+	pub fun NumEl(self) -> I64 {
+		match NumEl(self.shape) {
+			.Ok(n) => n
+			.Err(_) => 0
+		}
+	}
+
+	/// Returns `true` if the tensor has zero elements.
+	pub fun IsEmpty(self) -> Bool {
+		self.NumEl() == 0
+	}
+
+	/// Returns `true` if the tensor is a 0-D scalar.
+	pub fun IsScalar(self) -> Bool {
+		self.shape.Len() == 0
+	}
+
+	/// Returns `true` if the tensor has a standard row-major C-contiguous memory layout.
+	pub fun IsContiguous(self) -> Bool {
+		IsContiguousLayout(self.shape, self.strides)
+	}
+
+	/// Returns the backing `Storage` handle (for zero-overhead kernel access in submodules).
+	pub fun RawStorage(self) -> Storage {
+		self.storage
+	}
+
+	/// Computes the physical storage index for N-D `indices` (supports negative indices).
+	pub fun FlattenOffset(self, indices: List[I64]) -> I64 ! TensorError {
+		let rank = self.shape.Len()
+		if indices.Len() != rank {
+			return .Err(TensorError.New(
+				.IndexOutOfBounds,
+				"expected " + rank.ToString() + " indices, got " + indices.Len().ToString(),
+			))
+		}
+		var idx = self.offset
+		var i: I64 = 0
+		for i < rank {
+			let d = self.shape[i]
+			let raw = indices[i]
+			let norm = if raw < 0 { raw + d } else { raw }
+			if norm < 0 || norm >= d {
+				return .Err(TensorError.New(
+					.IndexOutOfBounds,
+					"index " + raw.ToString() + " out of bounds for axis " + i.ToString() + " of size " + d.ToString(),
+				))
+			}
+			idx += norm * self.strides[i]
+			i += 1
+		}
+		.Ok(idx)
+	}
+
+	// --- Element Get/Set ---
+
+	/// Reads the element at `indices` as `F64`.
+	pub fun GetF64(self, indices: List[I64]) -> F64 ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		.Ok(self.storage.GetAsF64(pos))
+	}
+
+	/// Reads the element at `indices` as `F32`.
+	pub fun GetF32(self, indices: List[I64]) -> F32 ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		let v = match self.storage {
+			.F32(xs) => xs[pos]
+			.F64(xs) => xs[pos] as F32
+			.I64(xs) => xs[pos] as F32
+			.U8(xs) => xs[pos] as F32
+		}
+		.Ok(v)
+	}
+
+	/// Reads the element at `indices` as `I64`.
+	pub fun GetI64(self, indices: List[I64]) -> I64 ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		let v = match self.storage {
+			.I64(xs) => xs[pos]
+			.U8(xs) => xs[pos] as I64
+			.F32(xs) => xs[pos] as I64
+			.F64(xs) => xs[pos] as I64
+		}
+		.Ok(v)
+	}
+
+	/// Reads the element at `indices` as `U8`.
+	pub fun GetU8(self, indices: List[I64]) -> U8 ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		let v = match self.storage {
+			.U8(xs) => xs[pos]
+			.I64(xs) => xs[pos] as U8
+			.F32(xs) => xs[pos] as U8
+			.F64(xs) => xs[pos] as U8
+		}
+		.Ok(v)
+	}
+
+	/// Writes `val` (cast to tensor dtype) into backing storage at `indices`.
+	pub fun SetF64(self, indices: List[I64], val: F64) -> Unit ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		self.storage.SetFromF64(pos, val)
+		.Ok(.())
+	}
+
+	/// Writes `val` into backing storage at `indices`.
+	pub fun SetF32(self, indices: List[I64], val: F32) -> Unit ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		match self.storage {
+			.F32(xs) => xs[pos] = val
+			.F64(xs) => xs[pos] = val as F64
+			.I64(xs) => xs[pos] = val as I64
+			.U8(xs) => xs[pos] = val as U8
+		}
+		.Ok(.())
+	}
+
+	/// Writes `val` into backing storage at `indices`.
+	pub fun SetI64(self, indices: List[I64], val: I64) -> Unit ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		match self.storage {
+			.I64(xs) => xs[pos] = val
+			.U8(xs) => xs[pos] = val as U8
+			.F32(xs) => xs[pos] = val as F32
+			.F64(xs) => xs[pos] = val as F64
+		}
+		.Ok(.())
+	}
+
+	/// Writes `val` into backing storage at `indices`.
+	pub fun SetU8(self, indices: List[I64], val: U8) -> Unit ! TensorError {
+		let pos = try self.FlattenOffset(indices)
+		match self.storage {
+			.U8(xs) => xs[pos] = val
+			.I64(xs) => xs[pos] = val as I64
+			.F32(xs) => xs[pos] = val as F32
+			.F64(xs) => xs[pos] = val as F64
+		}
+		.Ok(.())
+	}
+
+	/// Extracts the single scalar value as `F64` (requires `NumEl() == 1`).
+	pub fun ItemF64(self) -> F64 ! TensorError {
+		if self.NumEl() != 1 {
+			return .Err(TensorError.New(.ShapeMismatch, "ItemF64 requires a tensor with exactly 1 element"))
+		}
+		.Ok(self.storage.GetAsF64(self.offset))
+	}
+
+	/// Extracts the single scalar value as `F32` (requires `NumEl() == 1`).
+	pub fun ItemF32(self) -> F32 ! TensorError {
+		if self.NumEl() != 1 {
+			return .Err(TensorError.New(.ShapeMismatch, "ItemF32 requires a tensor with exactly 1 element"))
+		}
+		let v = match self.storage {
+			.F32(xs) => xs[self.offset]
+			.F64(xs) => xs[self.offset] as F32
+			.I64(xs) => xs[self.offset] as F32
+			.U8(xs) => xs[self.offset] as F32
+		}
+		.Ok(v)
+	}
+
+	/// Extracts the single scalar value as `I64` (requires `NumEl() == 1`).
+	pub fun ItemI64(self) -> I64 ! TensorError {
+		if self.NumEl() != 1 {
+			return .Err(TensorError.New(.ShapeMismatch, "ItemI64 requires a tensor with exactly 1 element"))
+		}
+		let v = match self.storage {
+			.I64(xs) => xs[self.offset]
+			.U8(xs) => xs[self.offset] as I64
+			.F32(xs) => xs[self.offset] as I64
+			.F64(xs) => xs[self.offset] as I64
+		}
+		.Ok(v)
+	}
+
+	/// Extracts the single scalar value as `U8` (requires `NumEl() == 1`).
+	pub fun ItemU8(self) -> U8 ! TensorError {
+		if self.NumEl() != 1 {
+			return .Err(TensorError.New(.ShapeMismatch, "ItemU8 requires a tensor with exactly 1 element"))
+		}
+		let v = match self.storage {
+			.U8(xs) => xs[self.offset]
+			.I64(xs) => xs[self.offset] as U8
+			.F32(xs) => xs[self.offset] as U8
+			.F64(xs) => xs[self.offset] as U8
+		}
+		.Ok(v)
+	}
+}

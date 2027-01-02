@@ -1,5 +1,5 @@
 //! Zero-GC SIMD neural network kernels over `fixed` raw pointers (`tensor.nn`).
-//! Accelerates `ReLU`, `Softmax`, `LogSoftmax`, `RMSNorm`, and `LayerNorm` for `F32` and `F64`.
+//! Accelerates `ReLU`, `Softmax`, and `LogSoftmax` for `F32` and `F64`.
 @file:NoGC
 @file:Unsafe
 
@@ -8,11 +8,13 @@ import core.simd
 
 // --- ReLU ---
 
+// SAFETY: Caller guarantees pinned valid readable `src[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun ReLUF32Ptr(src: *F32, dst: *F32, n: I64) {
 	let zero = simd.F32x4.Zero()
 	var i: I64 = 0
 	for i + 16 <= n {
+		// SAFETY: Loop guard `i + 16 <= n` keeps all four 4-lane loads and stores within `[0..n)`.
 		unsafe {
 			zero.Max(simd.F32x4.Load(src + i)).Store(dst + i)
 			zero.Max(simd.F32x4.Load(src + i + 4)).Store(dst + i + 4)
@@ -22,12 +24,14 @@ unsafe fun ReLUF32Ptr(src: *F32, dst: *F32, n: I64) {
 		i += 16
 	}
 	for i + 4 <= n {
+		// SAFETY: Loop guard `i + 4 <= n` keeps the 4-lane load and store within `[0..n)`.
 		unsafe {
 			zero.Max(simd.F32x4.Load(src + i)).Store(dst + i)
 		}
 		i += 4
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			let v = *(src + i)
 			*(dst + i) = if math.IsNaN(v as F64) || v > 0.0f32 {
@@ -40,11 +44,13 @@ unsafe fun ReLUF32Ptr(src: *F32, dst: *F32, n: I64) {
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid readable `src[0..n)` and writable `dst[0..n)` (`n >= 0`; in-place aliasing allowed).
 @NoGC
 unsafe fun ReLUF64Ptr(src: *F64, dst: *F64, n: I64) {
 	let zero = simd.F64x2.Zero()
 	var i: I64 = 0
 	for i + 8 <= n {
+		// SAFETY: Loop guard `i + 8 <= n` keeps all four 2-lane loads and stores within `[0..n)`.
 		unsafe {
 			zero.Max(simd.F64x2.Load(src + i)).Store(dst + i)
 			zero.Max(simd.F64x2.Load(src + i + 2)).Store(dst + i + 2)
@@ -54,12 +60,14 @@ unsafe fun ReLUF64Ptr(src: *F64, dst: *F64, n: I64) {
 		i += 8
 	}
 	for i + 2 <= n {
+		// SAFETY: Loop guard `i + 2 <= n` keeps the 2-lane load and store within `[0..n)`.
 		unsafe {
 			zero.Max(simd.F64x2.Load(src + i)).Store(dst + i)
 		}
 		i += 2
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read and write within `[0..n)`.
 		unsafe {
 			let v = *(src + i)
 			*(dst + i) = if math.IsNaN(v) || v > 0.0 { v } else { 0.0 }
@@ -70,15 +78,20 @@ unsafe fun ReLUF64Ptr(src: *F64, dst: *F64, n: I64) {
 
 // --- Contiguous Row Softmax / LogSoftmax ---
 
+// SAFETY: Caller guarantees pinned valid readable `src[0..n)` with `n >= 1`.
 @NoGC
 unsafe fun MaxRowF32Ptr(src: *F32, n: I64) -> F32 {
+	// SAFETY: `n >= 1` guarantees `src[0]` is valid.
 	var mx: F32 = unsafe { *src }
 	var i: I64 = 0
 	if n >= 8 {
+		// SAFETY: `n >= 8` guarantees `src[0..4)` is valid.
 		var m0 = unsafe { simd.F32x4.Load(src) }
+		// SAFETY: `n >= 8` guarantees `src[4..8)` is valid.
 		var m1 = unsafe { simd.F32x4.Load(src + 4) }
 		i = 8
 		for i + 8 <= n {
+			// SAFETY: Loop guard `i + 8 <= n` keeps both 4-lane loads within `[0..n)`.
 			unsafe {
 				m0 = m0.Max(simd.F32x4.Load(src + i))
 				m1 = m1.Max(simd.F32x4.Load(src + i + 4))
@@ -91,6 +104,7 @@ unsafe fun MaxRowF32Ptr(src: *F32, n: I64) -> F32 {
 		mx = if a > b { a } else { b }
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
 		unsafe {
 			let v = *(src + i)
 			if math.IsNaN(v as F64) || v > mx {
@@ -102,15 +116,20 @@ unsafe fun MaxRowF32Ptr(src: *F32, n: I64) -> F32 {
 	mx
 }
 
+// SAFETY: Caller guarantees pinned valid readable `src[0..n)` with `n >= 1`.
 @NoGC
 unsafe fun MaxRowF64Ptr(src: *F64, n: I64) -> F64 {
+	// SAFETY: `n >= 1` guarantees `src[0]` is valid.
 	var mx: F64 = unsafe { *src }
 	var i: I64 = 0
 	if n >= 4 {
+		// SAFETY: `n >= 4` guarantees `src[0..2)` is valid.
 		var m0 = unsafe { simd.F64x2.Load(src) }
+		// SAFETY: `n >= 4` guarantees `src[2..4)` is valid.
 		var m1 = unsafe { simd.F64x2.Load(src + 2) }
 		i = 4
 		for i + 4 <= n {
+			// SAFETY: Loop guard `i + 4 <= n` keeps both 2-lane loads within `[0..n)`.
 			unsafe {
 				m0 = m0.Max(simd.F64x2.Load(src + i))
 				m1 = m1.Max(simd.F64x2.Load(src + i + 2))
@@ -121,6 +140,7 @@ unsafe fun MaxRowF64Ptr(src: *F64, n: I64) -> F64 {
 		mx = if m.x0 > m.x1 { m.x0 } else { m.x1 }
 	}
 	for i < n {
+		// SAFETY: Loop guard `i < n` keeps scalar read within `[0..n)`.
 		unsafe {
 			let v = *(src + i)
 			if math.IsNaN(v) || v > mx {
@@ -164,16 +184,13 @@ fun ExpNegF32x4(x: simd.F32x4) -> simd.F32x4 {
 		k3 = -127i32
 	}
 	let kv = simd.F32x4.New(k0 as F32, k1 as F32, k2 as F32, k3 as F32)
-	// Cody-Waite reduction: r = xc - k * ln(2)
 	let r = xc - kv * ln2Hi - kv * ln2Lo
-	// Degree-5 minimax/Taylor polynomial for exp(r) on [-ln(2)/2, ln(2)/2]
 	let c5 = simd.F32x4.Splat(0.008333333767950535f32)
 	let c4 = simd.F32x4.Splat(0.0416666679084301f32)
 	let c3 = simd.F32x4.Splat(0.1666666716337204f32)
 	let c2 = simd.F32x4.Splat(0.5f32)
 	let c1 = simd.F32x4.Splat(1.0f32)
 	let p = c5.Fma(r, c4).Fma(r, c3).Fma(r, c2).Fma(r, c1).Fma(r, c1)
-	// Scale by 2^k (when k == -127, (k+127)<<23 == 0 -> 0.0f32; NaN * 0.0 == NaN)
 	let s0 = F32.FromBits(((k0 + 127i32) as U32) << 23u32)
 	let s1 = F32.FromBits(((k1 + 127i32) as U32) << 23u32)
 	let s2 = F32.FromBits(((k2 + 127i32) as U32) << 23u32)
@@ -181,12 +198,14 @@ fun ExpNegF32x4(x: simd.F32x4) -> simd.F32x4 {
 	p * simd.F32x4.New(s0, s1, s2, s3)
 }
 
+// SAFETY: Caller guarantees pinned valid `src[0..rows*cols)` and `dst[0..rows*cols)` with `rows >= 0, cols >= 1`.
 @NoGC
 unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog: Bool) {
 	var r: I64 = 0
 	for r < rows {
 		let sRow = src + r * cols
 		let dRow = dst + r * cols
+		// SAFETY: `r < rows` and `cols >= 1` keep `sRow[0..cols)` in-bounds.
 		let maxVal = unsafe { MaxRowF32Ptr(sRow, cols) }
 		let maxV = simd.F32x4.Splat(maxVal)
 		let max64 = maxVal as F64
@@ -200,6 +219,7 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				var a2 = simd.F32x4.Zero()
 				var a3 = simd.F32x4.Zero()
 				for k < chunkEnd {
+					// SAFETY: `k < chunkEnd <= cols` with 16-element alignment keeps all four 4-lane loads inside `sRow[0..cols)`.
 					unsafe {
 						a0 = a0 + ExpNegF32x4(simd.F32x4.Load(sRow + k) - maxV)
 						a1 = a1 + ExpNegF32x4(simd.F32x4.Load(sRow + k + 4) - maxV)
@@ -211,12 +231,14 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				sumExp += (a0 + a1 + (a2 + a3)).Sum() as F64
 			}
 			for k + 4 <= cols {
+				// SAFETY: Loop guard `k + 4 <= cols` keeps 4-lane load inside `sRow[0..cols)`.
 				unsafe {
 					sumExp += ExpNegF32x4(simd.F32x4.Load(sRow + k) - maxV).Sum() as F64
 				}
 				k += 4
 			}
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load inside `sRow[0..cols)`.
 				unsafe {
 					sumExp += math.Exp(*(sRow + k) as F64 - max64)
 				}
@@ -226,6 +248,7 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 			let logZV = simd.F32x4.Splat(logZ)
 			k = 0
 			for k + 16 <= cols {
+				// SAFETY: Loop guard `k + 16 <= cols` keeps all four 4-lane loads and stores inside `[0..cols)`.
 				unsafe {
 					(simd.F32x4.Load(sRow + k) - logZV).Store(dRow + k)
 					(simd.F32x4.Load(sRow + k + 4) - logZV).Store(dRow + k + 4)
@@ -235,19 +258,20 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				k += 16
 			}
 			for k + 4 <= cols {
+				// SAFETY: Loop guard `k + 4 <= cols` keeps 4-lane load and store inside `[0..cols)`.
 				unsafe {
 					(simd.F32x4.Load(sRow + k) - logZV).Store(dRow + k)
 				}
 				k += 4
 			}
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load and store inside `[0..cols)`.
 				unsafe {
 					*(dRow + k) = *(sRow + k) - logZ
 				}
 				k += 1
 			}
 		} else {
-			// Single vectorized exp pass: store exp(x - max) into dst, then scale by 1/sumExp via SIMD
 			var k: I64 = 0
 			for k + 16 <= cols {
 				let chunkEnd = math.MinI64(k + 256, cols - (cols - k) % 16)
@@ -256,6 +280,7 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				var a2 = simd.F32x4.Zero()
 				var a3 = simd.F32x4.Zero()
 				for k < chunkEnd {
+					// SAFETY: `k < chunkEnd <= cols` with 16-element alignment keeps all four 4-lane loads and stores inside `[0..cols)`.
 					unsafe {
 						let e0 = ExpNegF32x4(simd.F32x4.Load(sRow + k) - maxV)
 						let e1 = ExpNegF32x4(simd.F32x4.Load(sRow + k + 4) - maxV)
@@ -275,6 +300,7 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				sumExp += (a0 + a1 + (a2 + a3)).Sum() as F64
 			}
 			for k + 4 <= cols {
+				// SAFETY: Loop guard `k + 4 <= cols` keeps 4-lane load and store inside `[0..cols)`.
 				unsafe {
 					let e = ExpNegF32x4(simd.F32x4.Load(sRow + k) - maxV)
 					e.Store(dRow + k)
@@ -283,6 +309,7 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				k += 4
 			}
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load and store inside `[0..cols)`.
 				unsafe {
 					let e = math.Exp(*(sRow + k) as F64 - max64)
 					*(dRow + k) = e as F32
@@ -294,6 +321,7 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 			let invV = simd.F32x4.Splat(invSum)
 			k = 0
 			for k + 16 <= cols {
+				// SAFETY: Loop guard `k + 16 <= cols` keeps all four 4-lane loads and stores inside `dRow[0..cols)`.
 				unsafe {
 					(simd.F32x4.Load(dRow + k) * invV).Store(dRow + k)
 					(simd.F32x4.Load(dRow + k + 4) * invV).Store(dRow + k + 4)
@@ -303,12 +331,14 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 				k += 16
 			}
 			for k + 4 <= cols {
+				// SAFETY: Loop guard `k + 4 <= cols` keeps 4-lane load and store inside `dRow[0..cols)`.
 				unsafe {
 					(simd.F32x4.Load(dRow + k) * invV).Store(dRow + k)
 				}
 				k += 4
 			}
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load and store inside `dRow[0..cols)`.
 				unsafe {
 					*(dRow + k) = *(dRow + k) * invSum
 				}
@@ -319,17 +349,20 @@ unsafe fun SoftmaxContigF32Ptr(src: *F32, dst: *F32, rows: I64, cols: I64, isLog
 	}
 }
 
+// SAFETY: Caller guarantees pinned valid `src[0..rows*cols)` and `dst[0..rows*cols)` with `rows >= 0, cols >= 1`.
 @NoGC
 unsafe fun SoftmaxContigF64Ptr(src: *F64, dst: *F64, rows: I64, cols: I64, isLog: Bool) {
 	var r: I64 = 0
 	for r < rows {
 		let sRow = src + r * cols
 		let dRow = dst + r * cols
+		// SAFETY: `r < rows` and `cols >= 1` keep `sRow[0..cols)` in-bounds.
 		let maxVal = unsafe { MaxRowF64Ptr(sRow, cols) }
 		var sumExp: F64 = 0.0
 		if isLog {
 			var k: I64 = 0
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar read inside `sRow[0..cols)`.
 				unsafe {
 					sumExp += math.Exp(*(sRow + k) - maxVal)
 				}
@@ -339,6 +372,7 @@ unsafe fun SoftmaxContigF64Ptr(src: *F64, dst: *F64, rows: I64, cols: I64, isLog
 			let logZV = simd.F64x2.Splat(logZ)
 			k = 0
 			for k + 8 <= cols {
+				// SAFETY: Loop guard `k + 8 <= cols` keeps all four 2-lane loads and stores inside `[0..cols)`.
 				unsafe {
 					(simd.F64x2.Load(sRow + k) - logZV).Store(dRow + k)
 					(simd.F64x2.Load(sRow + k + 2) - logZV).Store(dRow + k + 2)
@@ -348,12 +382,14 @@ unsafe fun SoftmaxContigF64Ptr(src: *F64, dst: *F64, rows: I64, cols: I64, isLog
 				k += 8
 			}
 			for k + 2 <= cols {
+				// SAFETY: Loop guard `k + 2 <= cols` keeps 2-lane load and store inside `[0..cols)`.
 				unsafe {
 					(simd.F64x2.Load(sRow + k) - logZV).Store(dRow + k)
 				}
 				k += 2
 			}
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load and store inside `[0..cols)`.
 				unsafe {
 					*(dRow + k) = *(sRow + k) - logZ
 				}
@@ -362,6 +398,7 @@ unsafe fun SoftmaxContigF64Ptr(src: *F64, dst: *F64, rows: I64, cols: I64, isLog
 		} else {
 			var k: I64 = 0
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load and store inside `[0..cols)`.
 				unsafe {
 					let e = math.Exp(*(sRow + k) - maxVal)
 					*(dRow + k) = e
@@ -373,6 +410,7 @@ unsafe fun SoftmaxContigF64Ptr(src: *F64, dst: *F64, rows: I64, cols: I64, isLog
 			let invV = simd.F64x2.Splat(invSum)
 			k = 0
 			for k + 8 <= cols {
+				// SAFETY: Loop guard `k + 8 <= cols` keeps all four 2-lane loads and stores inside `dRow[0..cols)`.
 				unsafe {
 					(simd.F64x2.Load(dRow + k) * invV).Store(dRow + k)
 					(simd.F64x2.Load(dRow + k + 2) * invV).Store(dRow + k + 2)
@@ -382,12 +420,14 @@ unsafe fun SoftmaxContigF64Ptr(src: *F64, dst: *F64, rows: I64, cols: I64, isLog
 				k += 8
 			}
 			for k + 2 <= cols {
+				// SAFETY: Loop guard `k + 2 <= cols` keeps 2-lane load and store inside `dRow[0..cols)`.
 				unsafe {
 					(simd.F64x2.Load(dRow + k) * invV).Store(dRow + k)
 				}
 				k += 2
 			}
 			for k < cols {
+				// SAFETY: Loop guard `k < cols` keeps scalar load and store inside `dRow[0..cols)`.
 				unsafe {
 					*(dRow + k) = *(dRow + k) * invSum
 				}

@@ -1,0 +1,237 @@
+//! `Tensor` materialization (`Contiguous`, `Clone`), dtype casting, and `List` export (`tensor.core`).
+
+def Tensor {
+	/// Returns a C-contiguous tensor with identical elements.
+	/// If `self` is already C-contiguous with `offset == 0` and exact storage size, returns `self` directly;
+	/// otherwise materializes a fresh compact C-contiguous copy.
+	pub fun Contiguous(self) -> Tensor {
+		let n = self.NumEl()
+		if self.IsContiguous() && self.offset == 0 && self.storage.Len() == n {
+			return self
+		}
+		self.Clone()
+	}
+
+	/// Allocates a fresh compact C-contiguous copy of this tensor (`offset == 0`).
+	pub fun Clone(self) -> Tensor {
+		let n = self.NumEl()
+		let sh = CloneI64List(self.shape)
+		let st: Strides = match DefaultStrides(sh) {
+			.Ok(s) => s
+			.Err(_) => []
+		}
+		if n == 0 {
+			return Tensor{
+				dtype: self.dtype
+				shape: sh
+				strides: st
+				offset: 0
+				storage: Storage.Zeros(self.dtype, 0)
+			}
+		}
+		if self.IsContiguous() {
+			let off = self.offset
+			let newStorage = match self.storage {
+				.F32(src) => {
+					let dst = List[F32].WithCapacity(n)
+					dst.AppendSlice(src[off..off + n])
+					Storage.F32(dst)
+				}
+				.F64(src) => {
+					let dst = List[F64].WithCapacity(n)
+					dst.AppendSlice(src[off..off + n])
+					Storage.F64(dst)
+				}
+				.I64(src) => {
+					let dst = List[I64].WithCapacity(n)
+					dst.AppendSlice(src[off..off + n])
+					Storage.I64(dst)
+				}
+				.U8(src) => {
+					let dst = List[U8].WithCapacity(n)
+					dst.AppendSlice(src[off..off + n])
+					Storage.U8(dst)
+				}
+			}
+			return Tensor{
+				dtype: self.dtype
+				shape: sh
+				strides: st
+				offset: 0
+				storage: newStorage
+			}
+		}
+
+		// General strided odometer materialization
+		let rank = self.shape.Len()
+		let coords = List[I64].WithCapacity(rank)
+		var r: I64 = 0
+		for r < rank {
+			coords.Push(0)
+			r += 1
+		}
+		let newStorage = match self.storage {
+			.F32(src) => {
+				let dst = List[F32].WithCapacity(n)
+				var cur = self.offset
+				var i: I64 = 0
+				for i < n {
+					dst.Push(src[cur])
+					i += 1
+					if i < n {
+						match StepOdometer(self.shape, self.strides, coords, cur) {
+							.Some(nextOff) => cur = nextOff
+							.None => break
+						}
+					}
+				}
+				Storage.F32(dst)
+			}
+			.F64(src) => {
+				let dst = List[F64].WithCapacity(n)
+				var cur = self.offset
+				var i: I64 = 0
+				for i < n {
+					dst.Push(src[cur])
+					i += 1
+					if i < n {
+						match StepOdometer(self.shape, self.strides, coords, cur) {
+							.Some(nextOff) => cur = nextOff
+							.None => break
+						}
+					}
+				}
+				Storage.F64(dst)
+			}
+			.I64(src) => {
+				let dst = List[I64].WithCapacity(n)
+				var cur = self.offset
+				var i: I64 = 0
+				for i < n {
+					dst.Push(src[cur])
+					i += 1
+					if i < n {
+						match StepOdometer(self.shape, self.strides, coords, cur) {
+							.Some(nextOff) => cur = nextOff
+							.None => break
+						}
+					}
+				}
+				Storage.I64(dst)
+			}
+			.U8(src) => {
+				let dst = List[U8].WithCapacity(n)
+				var cur = self.offset
+				var i: I64 = 0
+				for i < n {
+					dst.Push(src[cur])
+					i += 1
+					if i < n {
+						match StepOdometer(self.shape, self.strides, coords, cur) {
+							.Some(nextOff) => cur = nextOff
+							.None => break
+						}
+					}
+				}
+				Storage.U8(dst)
+			}
+		}
+		Tensor{
+			dtype: self.dtype
+			shape: sh
+			strides: st
+			offset: 0
+			storage: newStorage
+		}
+	}
+
+	/// Casts this tensor to `targetDType`, returning a fresh C-contiguous tensor.
+	pub fun Cast(self, targetDType: DType) -> Tensor {
+		if self.dtype == targetDType {
+			return self.Clone()
+		}
+		let c = self.Contiguous()
+		let n = c.NumEl()
+		let sh = CloneI64List(c.shape)
+		let st: Strides = match DefaultStrides(sh) {
+			.Ok(s) => s
+			.Err(_) => []
+		}
+		let out = Storage.Zeros(targetDType, n)
+		var i: I64 = 0
+		for i < n {
+			match targetDType {
+				.I64 => {
+					let iv = match c.storage {
+						.I64(xs) => xs[i]
+						.U8(xs) => xs[i] as I64
+						.F32(xs) => xs[i] as I64
+						.F64(xs) => xs[i] as I64
+					}
+					match out {
+						.I64(dst) => dst[i] = iv
+						_ => {}
+					}
+				}
+				.U8 => {
+					let uv = match c.storage {
+						.U8(xs) => xs[i]
+						.I64(xs) => xs[i] as U8
+						.F32(xs) => xs[i] as U8
+						.F64(xs) => xs[i] as U8
+					}
+					match out {
+						.U8(dst) => dst[i] = uv
+						_ => {}
+					}
+				}
+				.F32 => out.SetFromF64(i, c.storage.GetAsF64(i))
+				.F64 => out.SetFromF64(i, c.storage.GetAsF64(i))
+			}
+			i += 1
+		}
+		Tensor{
+			dtype: targetDType
+			shape: sh
+			strides: st
+			offset: 0
+			storage: out
+		}
+	}
+
+	/// Materializes all logical elements in C-order as a fresh `List[F32]`.
+	pub fun ToF32List(self) -> List[F32] {
+		let c = self.Cast(.F32)
+		match c.storage {
+			.F32(xs) => xs
+			_ => []
+		}
+	}
+
+	/// Materializes all logical elements in C-order as a fresh `List[F64]`.
+	pub fun ToF64List(self) -> List[F64] {
+		let c = self.Cast(.F64)
+		match c.storage {
+			.F64(xs) => xs
+			_ => []
+		}
+	}
+
+	/// Materializes all logical elements in C-order as a fresh `List[I64]`.
+	pub fun ToI64List(self) -> List[I64] {
+		let c = self.Cast(.I64)
+		match c.storage {
+			.I64(xs) => xs
+			_ => []
+		}
+	}
+
+	/// Materializes all logical elements in C-order as a fresh `List[U8]`.
+	pub fun ToU8List(self) -> List[U8] {
+		let c = self.Cast(.U8)
+		match c.storage {
+			.U8(xs) => xs
+			_ => []
+		}
+	}
+}

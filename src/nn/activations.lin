@@ -45,7 +45,6 @@ pub fun ErfF64(x: F64) -> F64 {
 		return sign
 	}
 	if ax <= 3.5 {
-		// Positive-term Maclaurin expansion: erf(x) = (2/sqrt(pi)) * exp(-x^2) * sum_{n>=0} (2^n x^(2n+1)) / (2n+1)!!
 		let x2 = ax * ax
 		var term = ax
 		var sum = ax
@@ -60,8 +59,6 @@ pub fun ErfF64(x: F64) -> F64 {
 		}
 		return sign * TWO_OVER_SQRT_PI * math.Exp(-x2) * sum
 	}
-	// Continued fraction for erfc(x) when 3.5 < |x| < 6.0:
-	// erfc(x) = (exp(-x^2) / (sqrt(pi) * x)) * (1 / (1 + (1/2)/x^2 / (1 + (2/2)/x^2 / ...)))
 	let invX2 = 1.0 / (ax * ax)
 	var cf: F64 = 1.0
 	var k: I64 = 30
@@ -115,9 +112,11 @@ pub fun ReLU(x: core.Tensor) -> core.Tensor ! core.TensorError {
 	let st = try core.DefaultStrides(sh)
 	let outStorage = match c.RawStorage() {
 		.F32(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are overwritten by `ReLUF32Ptr` when `n > 0`.
 			let dst = unsafe { core.AllocF32Uninit(n) }
 			if n > 0 {
 				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
 					unsafe {
 						ReLUF32Ptr(src.AsPtr(), dst.AsPtr(), n)
 					}
@@ -126,9 +125,11 @@ pub fun ReLU(x: core.Tensor) -> core.Tensor ! core.TensorError {
 			core.Storage.F32(dst)
 		}
 		.F64(src) => {
+			// SAFETY: `n >= 0`; all `n` slots are overwritten by `ReLUF64Ptr` when `n > 0`.
 			let dst = unsafe { core.AllocF64Uninit(n) }
 			if n > 0 {
 				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `n` (`c` is contiguous with offset 0).
 					unsafe {
 						ReLUF64Ptr(src.AsPtr(), dst.AsPtr(), n)
 					}
@@ -173,6 +174,7 @@ pub fun ReLUInto(x: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
 		.F32(src) => match out.RawStorage() {
 			.F32(dst) => {
 				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned; validated contiguous bounds guarantee `[0..n)` and `[offO..offO+n)` are in-bounds (aliasing allowed).
 					unsafe {
 						ReLUF32Ptr(src.AsPtr(), dst.AsPtr() + offO, n)
 					}
@@ -184,6 +186,7 @@ pub fun ReLUInto(x: core.Tensor, out: core.Tensor) -> Unit ! core.TensorError {
 		.F64(src) => match out.RawStorage() {
 			.F64(dst) => {
 				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned; validated contiguous bounds guarantee `[0..n)` and `[offO..offO+n)` are in-bounds (aliasing allowed).
 					unsafe {
 						ReLUF64Ptr(src.AsPtr(), dst.AsPtr() + offO, n)
 					}
@@ -273,8 +276,10 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 		let rows = n / axisLen
 		let outStorage = match c.RawStorage() {
 			.F32(src) => {
+				// SAFETY: `n == rows * axisLen > 0`; `SoftmaxContigF32Ptr` overwrites all `n` slots.
 				let dst = unsafe { core.AllocF32Uninit(n) }
 				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `rows * axisLen == n` (`axisLen >= 1`).
 					unsafe {
 						SoftmaxContigF32Ptr(src.AsPtr(), dst.AsPtr(), rows, axisLen, isLog)
 					}
@@ -282,8 +287,10 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 				core.Storage.F32(dst)
 			}
 			.F64(src) => {
+				// SAFETY: `n == rows * axisLen > 0`; `SoftmaxContigF64Ptr` overwrites all `n` slots.
 				let dst = unsafe { core.AllocF64Uninit(n) }
 				fixed (src, dst) {
+					// SAFETY: `src` and `dst` are pinned with length `rows * axisLen == n` (`axisLen >= 1`).
 					unsafe {
 						SoftmaxContigF64Ptr(src.AsPtr(), dst.AsPtr(), rows, axisLen, isLog)
 					}
@@ -319,7 +326,6 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 	var baseOff: I64 = 0
 	var oi: I64 = 0
 	for oi < outerCount {
-		// Pass 1: find maximum along axis for shift invariance
 		var maxVal = storage.GetAsF64(baseOff)
 		var k: I64 = 1
 		for k < axisLen {
@@ -329,8 +335,6 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 			}
 			k += 1
 		}
-
-		// Pass 2: sum exp(x_k - maxVal) in F64
 		var sumExp: F64 = 0.0
 		k = 0
 		for k < axisLen {
@@ -338,8 +342,6 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 			sumExp += math.Exp(v - maxVal)
 			k += 1
 		}
-
-		// Pass 3: write normalized probabilities or log-probabilities
 		if isLog {
 			let logZ = maxVal + math.Ln(sumExp)
 			k = 0
@@ -359,7 +361,6 @@ fun EvalSoftmax(x: core.Tensor, axis: I64, isLog: Bool) -> core.Tensor ! core.Te
 				k += 1
 			}
 		}
-
 		oi += 1
 		if oi < outerCount {
 			match core.StepOdometer(outerShape, outerStrides, coords, baseOff) {
@@ -408,6 +409,7 @@ pub fun SoftmaxInto(x: core.Tensor, axis: I64, out: core.Tensor) -> Unit ! core.
 			.F32(src) => match out.RawStorage() {
 				.F32(dst) => {
 					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned; validated contiguous bounds keep `src[0..n)` and `dst[offO..offO+n)` in-bounds (`axisLen >= 1`).
 						unsafe {
 							SoftmaxContigF32Ptr(src.AsPtr(), dst.AsPtr() + offO, rows, axisLen, false)
 						}
@@ -419,6 +421,7 @@ pub fun SoftmaxInto(x: core.Tensor, axis: I64, out: core.Tensor) -> Unit ! core.
 			.F64(src) => match out.RawStorage() {
 				.F64(dst) => {
 					fixed (src, dst) {
+						// SAFETY: `src` and `dst` are pinned; validated contiguous bounds keep `src[0..n)` and `dst[offO..offO+n)` in-bounds (`axisLen >= 1`).
 						unsafe {
 							SoftmaxContigF64Ptr(src.AsPtr(), dst.AsPtr() + offO, rows, axisLen, false)
 						}

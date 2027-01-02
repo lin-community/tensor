@@ -1,0 +1,282 @@
+//! `CrossEntropyLoss`, `EmbeddingLookup`, and `ScaledDotProductAttention` (`tensor.nn`).
+
+import core.math
+import core.mem
+import tensor.core
+import tensor.linalg
+import tensor.ops
+
+fun NegInfF64() -> F64 {
+	// SAFETY: `U64` and `F64` are both 8-byte plain value types; `0xFFF0000000000000` is the IEEE-754 `-Inf` bit pattern.
+	unsafe mem.BitCast[F64, U64](0xFFF0000000000000u64)
+}
+
+/// Numerically stable Cross-Entropy Loss combining `LogSoftmax` and Negative Log Likelihood.
+/// Accepts `logits` of shape `[C]` with scalar `I64` `targets` (`[]`), or `logits` of shape `[N, C]`
+/// with 1-D `I64` `targets` (`[N]`). Returns a 0-D scalar tensor matching `logits.DType()`.
+pub fun CrossEntropyLoss(logits: core.Tensor, targets: core.Tensor) -> core.Tensor ! core.TensorError {
+	CrossEntropyLossWithIgnore(logits, targets, -100)
+}
+
+/// Cross-Entropy Loss ignoring samples whose target equals `ignoreIndex`.
+pub fun CrossEntropyLossWithIgnore(
+	logits: core.Tensor,
+	targets: core.Tensor,
+	ignoreIndex: I64,
+) -> core.Tensor ! core.TensorError {
+	try RequireFloat(logits, "CrossEntropyLoss")
+	if targets.DType() != .I64 {
+		return .Err(core.TensorError.New(
+			.InvalidDType,
+			"CrossEntropyLoss targets must have dtype I64, got " + targets.DType().Name(),
+		))
+	}
+	let lRank = logits.Rank()
+	var l2d = logits
+	var t1d = targets
+	if lRank == 1 {
+		if targets.Rank() != 0 {
+			return .Err(core.TensorError.New(.ShapeMismatch, "1-D logits require 0-D scalar target"))
+		}
+		l2d = try logits.Unsqueeze(0)
+		t1d = try targets.Unsqueeze(0)
+	} else if lRank == 2 {
+		if targets.Rank() != 1 || targets.Shape()[0] != logits.Shape()[0] {
+			return .Err(core.TensorError.New(.ShapeMismatch, "2-D logits [N, C] require 1-D targets [N]"))
+		}
+	} else {
+		return .Err(core.TensorError.New(.InvalidShape, "CrossEntropyLoss requires 1-D [C] or 2-D [N, C] logits"))
+	}
+
+	let sh = l2d.Shape()
+	let batch = sh[0]
+	let numClasses = sh[1]
+	if batch == 0 || numClasses == 0 {
+		return .Err(core.TensorError.New(.EmptyTensor, "CrossEntropyLoss cannot operate on empty logits"))
+	}
+
+	let lc = l2d.Contiguous()
+	let tc = t1d.Contiguous()
+	let lStorage = lc.RawStorage()
+	let tStorage = match tc.RawStorage() {
+		.I64(xs) => xs
+		_ => return .Err(core.TensorError.New(.InvalidDType, "internal target storage mismatch"))
+	}
+
+	var totalLoss: F64 = 0.0
+	var validCount: I64 = 0
+	var n: I64 = 0
+	for n < batch {
+		let target = tStorage[n]
+		if target == ignoreIndex {
+			n += 1
+			continue
+		}
+		if target < 0 || target >= numClasses {
+			return .Err(core.TensorError.New(
+				.IndexOutOfBounds,
+				"CrossEntropyLoss target " + target.ToString() + " out of range [0, " + numClasses.ToString() + ")",
+			))
+		}
+		let rowBase = n * numClasses
+		var maxVal = lStorage.GetAsF64(rowBase)
+		var cIdx: I64 = 1
+		for cIdx < numClasses {
+			let v = lStorage.GetAsF64(rowBase + cIdx)
+			if math.IsNaN(v) || v > maxVal {
+				maxVal = v
+			}
+			cIdx += 1
+		}
+		var sumExp: F64 = 0.0
+		cIdx = 0
+		for cIdx < numClasses {
+			sumExp += math.Exp(lStorage.GetAsF64(rowBase + cIdx) - maxVal)
+			cIdx += 1
+		}
+		let logSumExp = maxVal + math.Ln(sumExp)
+		let targetLogit = lStorage.GetAsF64(rowBase + target)
+		totalLoss += logSumExp - targetLogit
+		validCount += 1
+		n += 1
+	}
+
+	let meanLoss = if validCount > 0 {
+		totalLoss / validCount as F64
+	} else {
+		0.0
+	}
+	if logits.DType() == .F32 {
+		return .Ok(core.Tensor.ScalarF32(meanLoss as F32))
+	}
+	.Ok(core.Tensor.ScalarF64(meanLoss))
+}
+
+/// Embedding table lookup: maps `indices` (`I64` tensor of shape `[...]`) into rows of
+/// `table` (2-D `[vocabSize, embedDim]`), returning a contiguous tensor of shape `[..., embedDim]`.
+pub fun EmbeddingLookup(table: core.Tensor, indices: core.Tensor) -> core.Tensor ! core.TensorError {
+	if table.Rank() != 2 {
+		return .Err(core.TensorError.New(.InvalidShape, "EmbeddingLookup table must be 2-D [V, D]"))
+	}
+	if indices.DType() != .I64 {
+		return .Err(core.TensorError.New(.InvalidDType, "EmbeddingLookup indices must have dtype I64"))
+	}
+	let tShape = table.Shape()
+	let vocab = tShape[0]
+	let dim = tShape[1]
+	let tc = table.Contiguous()
+	let ic = indices.Contiguous()
+	let idxCount = ic.NumEl()
+	let idxBuf = match ic.RawStorage() {
+		.I64(xs) => xs
+		_ => return .Err(core.TensorError.New(.InvalidDType, "internal indices storage mismatch"))
+	}
+
+	let outShape = core.CloneI64List(indices.Shape())
+	outShape.Push(dim)
+	let outNumel = try core.NumEl(outShape)
+	let outStrides = try core.DefaultStrides(outShape)
+	let dtype = table.DType()
+
+	// Validate all indices before copying
+	var i: I64 = 0
+	for i < idxCount {
+		let tok = idxBuf[i]
+		if tok < 0 || tok >= vocab {
+			return .Err(core.TensorError.New(
+				.IndexOutOfBounds,
+				"embedding index " + tok.ToString() + " out of bounds for vocab size " + vocab.ToString(),
+			))
+		}
+		i += 1
+	}
+
+	let outStorage = match tc.RawStorage() {
+		.F32(src) => {
+			let dst = List[F32].WithCapacity(outNumel)
+			var k: I64 = 0
+			for k < idxCount {
+				let rowOff = idxBuf[k] * dim
+				if dim > 0 {
+					dst.AppendSlice(src[rowOff..rowOff + dim])
+				}
+				k += 1
+			}
+			core.Storage.F32(dst)
+		}
+		.F64(src) => {
+			let dst = List[F64].WithCapacity(outNumel)
+			var k: I64 = 0
+			for k < idxCount {
+				let rowOff = idxBuf[k] * dim
+				if dim > 0 {
+					dst.AppendSlice(src[rowOff..rowOff + dim])
+				}
+				k += 1
+			}
+			core.Storage.F64(dst)
+		}
+		.I64(src) => {
+			let dst = List[I64].WithCapacity(outNumel)
+			var k: I64 = 0
+			for k < idxCount {
+				let rowOff = idxBuf[k] * dim
+				if dim > 0 {
+					dst.AppendSlice(src[rowOff..rowOff + dim])
+				}
+				k += 1
+			}
+			core.Storage.I64(dst)
+		}
+		.U8(src) => {
+			let dst = List[U8].WithCapacity(outNumel)
+			var k: I64 = 0
+			for k < idxCount {
+				let rowOff = idxBuf[k] * dim
+				if dim > 0 {
+					dst.AppendSlice(src[rowOff..rowOff + dim])
+				}
+				k += 1
+			}
+			core.Storage.U8(dst)
+		}
+	}
+
+	core.Tensor.FromParts(dtype, outShape, outStrides, 0, outStorage)
+}
+
+/// Scaled Dot-Product Attention: `Softmax((Q @ K^T) / sqrt(d_k) + mask + causalMask) @ V`.
+/// Supports 2-D `[S, D]` and N-D multi-head batched inputs `[..., S_q, D]` (Q),
+/// `[..., S_k, D]` (K), `[..., S_k, D_v]` (V) with optional additive attention `mask`
+/// and optional `isCausal` upper-triangular masking (`col > row -> -Inf`).
+pub fun ScaledDotProductAttention(
+	q: core.Tensor,
+	k: core.Tensor,
+	v: core.Tensor,
+	mask: ?core.Tensor,
+	isCausal: Bool,
+) -> core.Tensor ! core.TensorError {
+	try RequireFloat(q, "ScaledDotProductAttention")
+	let dtype = q.DType()
+	if k.DType() != dtype || v.DType() != dtype {
+		return .Err(core.TensorError.New(.InvalidDType, "ScaledDotProductAttention requires Q, K, V to have matching float dtype"))
+	}
+	if q.Rank() < 2 || k.Rank() < 2 || v.Rank() < 2 {
+		return .Err(core.TensorError.New(.InvalidShape, "ScaledDotProductAttention requires Q, K, V with rank >= 2"))
+	}
+	let dQ = try q.Dim(-1)
+	let dK = try k.Dim(-1)
+	if dQ != dK || dQ <= 0 {
+		return .Err(core.TensorError.New(.ShapeMismatch, "ScaledDotProductAttention Q and K head dimensions must match and be > 0"))
+	}
+	let sK = try k.Dim(-2)
+	let sV = try v.Dim(-2)
+	if sK != sV || sK <= 0 {
+		return .Err(core.TensorError.New(.ShapeMismatch, "ScaledDotProductAttention K and V sequence lengths must match and be > 0"))
+	}
+
+	let kT = try k.Transpose(-2, -1)
+	var scores = try linalg.MatMul(q, kT)
+	let scale = 1.0 / math.Sqrt(dQ as F64)
+	scores = try ops.MulScalar(scores, scale)
+
+	match mask {
+		.Some(m) => {
+			if m.DType() != dtype {
+				return .Err(core.TensorError.New(.InvalidDType, "ScaledDotProductAttention mask dtype must match Q/K/V dtype"))
+			}
+			scores = try ops.Add(scores, m)
+		}
+		.None => {}
+	}
+
+	if isCausal {
+		let sc = scores.Clone()
+		let sh = sc.Shape()
+		let r = sh.Len()
+		let seqQ = sh[r - 2]
+		let seqK = sh[r - 1]
+		let matSize = seqQ * seqK
+		let batches = if matSize > 0 { sc.NumEl() / matSize } else { 0 }
+		let negInf = NegInfF64()
+		let st = sc.RawStorage()
+		var b: I64 = 0
+		for b < batches {
+			let base = b * matSize
+			var row: I64 = 0
+			for row < seqQ {
+				var col = row + 1
+				for col < seqK {
+					st.SetFromF64(base + row * seqK + col, negInf)
+					col += 1
+				}
+				row += 1
+			}
+			b += 1
+		}
+		scores = sc
+	}
+
+	let attnWeights = try Softmax(scores, -1)
+	linalg.MatMul(attnWeights, v)
+}

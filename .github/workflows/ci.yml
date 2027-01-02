@@ -42,6 +42,46 @@ jobs:
       - name: Verify Lin version
         run: lin --version
 
+      - name: Static gates (<=600L, pure-Lin, SAFETY comments)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          errors = []
+          unsafe_pat = re.compile(r'\bunsafe\b')
+          pure_forbid = re.compile(r'^\s*(import\s+std\.ffi\b|@Extern\b|@Link\b)')
+          total_unsafe = 0
+          max_lines = 0
+          max_file = ""
+
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              n = len(lines)
+              if n > max_lines:
+                  max_lines, max_file = n, str(p)
+              if n > 600:
+                  errors.append(f"{p}: {n} lines exceeds 600L limit")
+              for idx, line in enumerate(lines, 1):
+                  if pure_forbid.search(line):
+                      errors.append(f"{p}:{idx}: forbidden non-pure-Lin construct: {line.strip()}")
+                  code = line.split("//", 1)[0]
+                  if unsafe_pat.search(code):
+                      total_unsafe += 1
+                      window = lines[max(0, idx - 4):idx - 1]
+                      if not any("// SAFETY:" in prev for prev in window):
+                          errors.append(f"{p}:{idx}: missing '// SAFETY:' within 3 lines above: {line.strip()}")
+
+          if errors:
+              for e in errors:
+                  print("GATE FAIL:", e, file=sys.stderr)
+              sys.exit(1)
+          print(f"Static gates OK: max={max_file} ({max_lines}L <= 600L), pure-Lin=OK, unsafe={total_unsafe}/{total_unsafe} documented")
+          PY
+
       - name: Format check
         run: lin fmt --check .
 
@@ -63,9 +103,16 @@ jobs:
             done
           done
 
-      - name: Run tests
+      - name: Run tests (default)
         run: lin test --no-cache -v ./...
+
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v ./...
 
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v ./...
+
+      - name: UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v ./...

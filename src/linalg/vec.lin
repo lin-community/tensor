@@ -1,0 +1,183 @@
+//! Vector inner product (`Dot`), outer product (`Outer`), and 2-D transpose (`Transpose2D`) (`tensor.linalg`).
+
+import tensor.core
+
+/// 1-D vector inner (dot) product returning a 0-D scalar tensor of matching dtype (`F32`, `F64`, or `I64`).
+pub fun Dot(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != b.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "Dot requires matching dtypes"))
+	}
+	if a.Rank() != 1 || b.Rank() != 1 {
+		return .Err(core.TensorError.New(.InvalidShape, "Dot requires two 1-D tensors"))
+	}
+	let n = a.Shape()[0]
+	if n != b.Shape()[0] {
+		return .Err(core.TensorError.New(.ShapeMismatch, "Dot length mismatch: " + n.ToString() + " vs " + b.Shape()[0].ToString()))
+	}
+	let offA = a.Offset()
+	let offB = b.Offset()
+	let strA = a.Strides()[0]
+	let strB = b.Strides()[0]
+	match a.RawStorage() {
+		.F32(sa) => match b.RawStorage() {
+			.F32(sb) => {
+				if n == 0 {
+					return .Ok(core.Tensor.ScalarF32(0.0f32))
+				}
+				if strA == 1 && strB == 1 {
+					var acc: F64 = 0.0
+					fixed (sa, sb) {
+						// SAFETY: `sa` and `sb` are pinned; Tensor bounds validation guarantees `[offA..offA+n)` and `[offB..offB+n)` are in-bounds.
+						unsafe {
+							acc = DotContigF32Ptr(sa.AsPtr() + offA, sb.AsPtr() + offB, n)
+						}
+					}
+					return .Ok(core.Tensor.ScalarF32(acc as F32))
+				}
+				var acc: F64 = 0.0
+				var i: I64 = 0
+				for i < n {
+					acc += sa[offA + i * strA] as F64 * sb[offB + i * strB] as F64
+					i += 1
+				}
+				.Ok(core.Tensor.ScalarF32(acc as F32))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+		.F64(sa) => match b.RawStorage() {
+			.F64(sb) => {
+				if n == 0 {
+					return .Ok(core.Tensor.ScalarF64(0.0))
+				}
+				if strA == 1 && strB == 1 {
+					var acc: F64 = 0.0
+					fixed (sa, sb) {
+						// SAFETY: `sa` and `sb` are pinned; Tensor bounds validation guarantees `[offA..offA+n)` and `[offB..offB+n)` are in-bounds.
+						unsafe {
+							acc = DotContigF64Ptr(sa.AsPtr() + offA, sb.AsPtr() + offB, n)
+						}
+					}
+					return .Ok(core.Tensor.ScalarF64(acc))
+				}
+				var acc: F64 = 0.0
+				var i: I64 = 0
+				for i < n {
+					acc += sa[offA + i * strA] * sb[offB + i * strB]
+					i += 1
+				}
+				.Ok(core.Tensor.ScalarF64(acc))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+		.I64(sa) => match b.RawStorage() {
+			.I64(sb) => {
+				var acc: I64 = 0
+				var i: I64 = 0
+				for i < n {
+					acc += sa[offA + i * strA] * sb[offB + i * strB]
+					i += 1
+				}
+				.Ok(core.Tensor.ScalarI64(acc))
+			}
+			_ => .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+		.U8(_) => .Err(core.TensorError.New(.InvalidDType, "Dot does not support U8 tensors"))
+	}
+}
+
+/// Outer product of two 1-D vectors `a[M]` and `b[N]`, returning a 2-D `[M, N]` matrix.
+pub fun Outer(a: core.Tensor, b: core.Tensor) -> core.Tensor ! core.TensorError {
+	let dtype = a.DType()
+	if dtype != b.DType() {
+		return .Err(core.TensorError.New(.InvalidDType, "Outer requires matching dtypes"))
+	}
+	if a.Rank() != 1 || b.Rank() != 1 {
+		return .Err(core.TensorError.New(.InvalidShape, "Outer requires two 1-D tensors"))
+	}
+	let m = a.Shape()[0]
+	let n = b.Shape()[0]
+	let total = try core.NumEl([m, n])
+	let outStrides = try core.DefaultStrides([m, n])
+	let offA = a.Offset()
+	let offB = b.Offset()
+	let strA = a.Strides()[0]
+	let strB = b.Strides()[0]
+
+	let outStorage = match a.RawStorage() {
+		.F32(sa) => match b.RawStorage() {
+			.F32(sb) => {
+				let dst = List[F32].WithCapacity(total)
+				var i: I64 = 0
+				for i < m {
+					let av = sa[offA + i * strA]
+					var j: I64 = 0
+					for j < n {
+						dst.Push(av * sb[offB + j * strB])
+						j += 1
+					}
+					i += 1
+				}
+				core.Storage.F32(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+		.F64(sa) => match b.RawStorage() {
+			.F64(sb) => {
+				let dst = List[F64].WithCapacity(total)
+				var i: I64 = 0
+				for i < m {
+					let av = sa[offA + i * strA]
+					var j: I64 = 0
+					for j < n {
+						dst.Push(av * sb[offB + j * strB])
+						j += 1
+					}
+					i += 1
+				}
+				core.Storage.F64(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+		.I64(sa) => match b.RawStorage() {
+			.I64(sb) => {
+				let dst = List[I64].WithCapacity(total)
+				var i: I64 = 0
+				for i < m {
+					let av = sa[offA + i * strA]
+					var j: I64 = 0
+					for j < n {
+						dst.Push(av * sb[offB + j * strB])
+						j += 1
+					}
+					i += 1
+				}
+				core.Storage.I64(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+		.U8(sa) => match b.RawStorage() {
+			.U8(sb) => {
+				let dst = List[U8].WithCapacity(total)
+				var i: I64 = 0
+				for i < m {
+					let av = sa[offA + i * strA]
+					var j: I64 = 0
+					for j < n {
+						dst.Push(av * sb[offB + j * strB])
+						j += 1
+					}
+					i += 1
+				}
+				core.Storage.U8(dst)
+			}
+			_ => return .Err(core.TensorError.New(.InvalidDType, "internal storage mismatch"))
+		}
+	}
+	core.Tensor.FromParts(dtype, [m, n], outStrides, 0, outStorage)
+}
+
+/// Zero-copy 2-D matrix transpose (validates rank == 2).
+pub fun Transpose2D(a: core.Tensor) -> core.Tensor ! core.TensorError {
+	a.Transpose2D()
+}
